@@ -119,31 +119,41 @@ jobs:
       - name: Warm up Kotlin/Native toolchain
         run: |
           set -euo pipefail
-          # downloadKonanToolchain<Target> — ровно та задача, которая материализует
-          # clang/sysroot в ~/.konan/dependencies. Компиляция метадаты для этого
-          # НЕ подходит: такой задачи не существует в KMP-проекте.
+          # 1) Ставим K/N-дистрибуцию (её же выберет сборка).
           ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
 
-          # ⚠️ Этого мало. kn-clang ищет clang в ~/.konan/dependencies/<llvm>, а
-          # задача downloadKonanToolchain качает туда только lldb (для профиля
-          # default зависимости macos_arm64 — это один lldb-4-macos). Сам LLVM
-          # входит в профиль 'user', который Gradle не запрашивает:
-          #   llvm.macos_arm64.user = llvm-21-aarch64-macos-essentials-97
-          # Поэтому докачиваем ровно этот архив сами — иначе сборка OpenSSL
-          # падает с 'No such file: .../llvm-21-aarch64-macos-essentials-97/bin/clang'.
-          KONAN_DIR="${HOME}/.konan"
-          LLVM_DIR="llvm-21-aarch64-macos-essentials-97"
-          if [ ! -x "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" ]; then
-            mkdir -p "${KONAN_DIR}/dependencies"
-            echo "качаю ${LLVM_DIR}..."
-            curl -fsSL \
-              "https://download.jetbrains.com/kotlin/native/${LLVM_DIR}.tar.gz" \
+          # 2) kn-clang ищет clang в ~/.konan/dependencies/<llvm>, но задача
+          # downloadKonanToolchain кладёт туда только lldb: для macos_arm64
+          # профиль default — это один lldb-4-macos. LLVM сидит в профиле 'user'
+          # (llvm.macos_arm64.user), который Gradle не запрашивает.
+          #
+          # Имя каталога ЗАВИСИТ ОТ ВЕРСИИ K/N, поэтому не хардкодим: читаем
+          # llvm.macos_arm64.user из konan.properties той дистрибуции, что реально
+          # поставилась. С захардкоженным именем шаг падал на 404 при другом
+          # KONAN_VERSION — проверено на живом раннере.
+          PROPS=$(find "${HOME}/.konan" -maxdepth 3 -name konan.properties -path "*kotlin-native-prebuilt-macos*" | head -1)
+          if [ -z "$PROPS" ]; then
+            echo "ERROR: konan.properties не найден в ~/.konan"
+            ls -la "${HOME}/.konan" || true
+            exit 1
+          fi
+          echo "konan.properties: $PROPS"
+          LLVM_DIR=$(grep -E '^llvm\.macos_arm64\.user[[:space:]]*=' "$PROPS" | head -1 | sed 's/.*=[[:space:]]*//' | tr -d '\r')
+          if [ -z "$LLVM_DIR" ]; then
+            echo "ERROR: llvm.macos_arm64.user не найден в $PROPS"
+            grep -E '^llvm\.macos_arm64' "$PROPS" || true
+            exit 1
+          fi
+          echo "LLVM для macos_arm64: $LLVM_DIR"
+
+          if [ ! -x "${HOME}/.konan/dependencies/${LLVM_DIR}/bin/clang" ]; then
+            mkdir -p "${HOME}/.konan/dependencies"
+            curl -fsSL "https://download.jetbrains.com/kotlin/native/${LLVM_DIR}.tar.gz" \
               -o /tmp/llvm.tar.gz
-            tar -xzf /tmp/llvm.tar.gz -C "${KONAN_DIR}/dependencies"
+            tar -xzf /tmp/llvm.tar.gz -C "${HOME}/.konan/dependencies"
             rm -f /tmp/llvm.tar.gz
           fi
-          echo "clang: ${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang"
-          "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" --version | head -2
+          "${HOME}/.konan/dependencies/${LLVM_DIR}/bin/clang" --version | head -2
 
       # Компилируем ВСЕ Apple-цели. Это ловит поломку mac-сборки на PR, а не в
       # момент релиза, где она стоит дорого.
