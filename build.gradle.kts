@@ -365,14 +365,25 @@ kotlin.targets.withType<org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarge
     nativeTarget.binaries.all {
         if (opensslBuild != null) {
             // Self-built OpenSSL: the .a is already attached via -include-binary
-            // above. Only the platform system libs (resolv/m/dl/pthread, or the
-            // Windows sockets stack) need to be named at link time.
-            val linuxExtras = if (targetName.startsWith("linux") || targetName.startsWith("android")) {
-                listOf("-lresolv", "-lm", "-lpthread", "-lutil", "-lcrypt", "-lrt", "-ldl")
-            } else {
-                listOf("-lwsock32", "-lws2_32", "-lcrypt32", "-lbcrypt")
+            // above. Only the platform system libs need to be named at link time.
+            //
+            // ⚠️ Три ветки, а не две. Всё, что не linux/android, раньше получало
+            // Windows-стек (-lwsock32 -lws2_32 -lcrypt32 -lbcrypt) — и macOS-линковка
+            // падала с `ld: library 'wsock32' not found`, потому что такой
+            // библиотеки в darwin нет. Ошибка была невидимой на linux-хосте: там
+            // эта ветка не выполнялась.
+            val systemLibs = when {
+                targetName.startsWith("linux") || targetName.startsWith("android") ->
+                    listOf("-lresolv", "-lm", "-lpthread", "-lutil", "-lcrypt", "-lrt", "-ldl")
+                targetName.startsWith("mingw") ->
+                    listOf("-lwsock32", "-lws2_32", "-lcrypt32", "-lbcrypt")
+                else ->
+                    // Apple (macos/ios/tvos/watchos): OpenSSL статически вшит в
+                    // бинарь, из системы нужны только базовые фреймворки, и их
+                    // уже добавляет сам Kotlin/Native.
+                    emptyList()
             }
-            linkerOpts(linuxExtras)
+            linkerOpts(systemLibs)
         } else {
             // No self-built OpenSSL for this target: link against the host's
             // system / SDK libssl + libcrypto (only used on developer machines
