@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.konan.target.HostManager
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import pw.binom.kotlin.clang.KnClangExtension
 import pw.binom.tls.gradle.AppleClangFallback
+import pw.binom.tls.gradle.AppleSdkEnv
 import pw.binom.tls.gradle.CFlagsUtil
 import pw.binom.tls.gradle.OpenSSLBuildTask
 import pw.binom.tls.gradle.OpenSslBuildGuard
@@ -179,7 +180,7 @@ fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
         "CXX" to cxxCompiler.absolutePath,
         "AR" to archiver.absolutePath,
         "RANLIB" to (if (ranlib.exists()) ranlib.absolutePath else "ranlib"),
-    )
+    ) + AppleSdkEnv.forFlags(tc.cFlags)
     return OpenSSLToolchain(opensslConfigureName(kt), cflags, env)
 }
 
