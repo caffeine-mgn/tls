@@ -4,14 +4,14 @@ import java.security.KeyFactory
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate as JdkCert
 import javax.net.ssl.KeyManager
 import javax.net.ssl.KeyManagerFactory
-import javax.net.ssl.SSLContext as JdkSSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import java.security.cert.X509Certificate as JdkCert
+import javax.net.ssl.SSLContext as JdkSSLContext
 
 actual class SSLContext internal constructor(
     private val jvmContext: JdkSSLContext,
@@ -108,7 +108,8 @@ actual class SSLContext internal constructor(
                     val ks = KeyStore.getInstance(KeyStore.getDefaultType())
                     ks.load(null, null)
                     config.trustedCertificates.forEachIndexed { i, der ->
-                        val cert = CertificateFactory.getInstance("X.509")
+                        val cert = CertificateFactory
+                            .getInstance("X.509")
                             .generateCertificate(der.inputStream()) as JdkCert
                         ks.setCertificateEntry("trusted-$i", cert)
                     }
@@ -134,7 +135,8 @@ actual class SSLContext internal constructor(
 
         actual fun server(config: ServerTlsConfig): SSLContext {
             val certs = config.certChainDer.map { der ->
-                CertificateFactory.getInstance("X.509")
+                CertificateFactory
+                    .getInstance("X.509")
                     .generateCertificate(der.inputStream()) as JdkCert
             }
             val key = decodePrivateKey(config.privateKeyDer)
@@ -153,7 +155,8 @@ actual class SSLContext internal constructor(
                     val ks = KeyStore.getInstance(KeyStore.getDefaultType())
                     ks.load(null, null)
                     config.trustedClientIssuers.forEachIndexed { i, der ->
-                        val cert = CertificateFactory.getInstance("X.509")
+                        val cert = CertificateFactory
+                            .getInstance("X.509")
                             .generateCertificate(der.inputStream()) as JdkCert
                         ks.setCertificateEntry("client-ca-$i", cert)
                     }
@@ -176,7 +179,8 @@ actual class SSLContext internal constructor(
 
         private fun keyManagersFor(cert: ClientCertificate): KeyManagerFactory {
             val certs = cert.certChainDer.map { der ->
-                CertificateFactory.getInstance("X.509")
+                CertificateFactory
+                    .getInstance("X.509")
                     .generateCertificate(der.inputStream()) as JdkCert
             }
             return keyManagersFor(certs, decodePrivateKey(cert.privateKeyDer))

@@ -10,11 +10,11 @@ import openssl3.OPENSSL_init_ssl
 import openssl3.SSL_CTX
 import openssl3.SSL_CTX_free
 import openssl3.SSL_CTX_new
+import openssl3.SSL_VERIFY_NONE
+import openssl3.SSL_VERIFY_PEER
 import openssl3.SSL_new
 import openssl3.SSL_set_accept_state
 import openssl3.SSL_set_connect_state
-import openssl3.SSL_VERIFY_NONE
-import openssl3.SSL_VERIFY_PEER
 import openssl3.TLS1_2_VERSION
 import openssl3.TLS1_3_VERSION
 import openssl3.TLS_client_method

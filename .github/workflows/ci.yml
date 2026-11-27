@@ -123,8 +123,13 @@ jobs:
           # clang/sysroot в ~/.konan/dependencies. Компиляция метадаты для этого
           # НЕ подходит: такой задачи не существует в KMP-проекте.
           ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
-          ls ~/.konan/dependencies/ | head -20
-          find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
+          # ⚠️ На macOS K/N 2.4.20 ставит компилятор в ~/.konan/kotlin-native-prebuilt-*,
+          # а ~/.konan/dependencies/ (там, где kn-clang ищет clang) создаётся
+          # ЛЕНИВО — только когда реально нужен тулчейн таргета. Поэтому здесь
+          # каталога может не быть, и `ls` на нём валит шаг из-за -e в pipefail.
+          # Смотрим оба места, но отсутствие не считаем ошибкой.
+          ls -d ~/.konan/* 2>/dev/null || true
+          find ~/.konan -maxdepth 4 -name clang -type f 2>/dev/null | head -5 || true
 
       # Компилируем ВСЕ Apple-цели. Это ловит поломку mac-сборки на PR, а не в
       # момент релиза, где она стоит дорого.
