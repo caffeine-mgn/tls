@@ -180,7 +180,7 @@ fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
         "CXX" to cxxCompiler.absolutePath,
         "AR" to archiver.absolutePath,
         "RANLIB" to (if (ranlib.exists()) ranlib.absolutePath else "ranlib"),
-    ) + AppleSdkEnv.forFlags(tc.cFlags)
+    ) + AppleSdkEnv.forTarget(kt.name, tc.cFlags)
     return OpenSSLToolchain(opensslConfigureName(kt), cflags, env)
 }
 
