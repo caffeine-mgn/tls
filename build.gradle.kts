@@ -382,3 +382,59 @@ tasks.withType<Test>().configureEach {
         showStackTraces = true
     }
 }
+
+// ---------------------------------------------------------------------------
+// Публикация в Maven Central.
+//
+// Плагин vanniktech подключает задачи, но без этой конфигурации публикация
+// уходит без координат/POM-метаданных, и Sonatype отклоняет деплой. Координаты
+// (pw.binom:tls) уже заданы через group + имя проекта.
+//
+// Секреты приходят только из CI (-P-свойства) либо из ~/.gradle/gradle.properties
+// локально; в репозитории их нет. Локальная публикация в mavenLocal работает
+// без всего этого — так потребители (sip-kmp) и берут снапшот.
+// ---------------------------------------------------------------------------
+mavenPublishing {
+    // Автоматический релиз в Central после закрытия staging-репозитория.
+    publishToMavenCentral(automaticRelease = true)
+
+    // Подпись включается только когда есть GPG: локальный publishToMavenLocal
+    // не должен требовать ключа, иначе библиотеку нельзя собрать без секретов.
+    val signingKeyId = findProperty("signing.gnupg.keyName") as String?
+    if (signingKeyId != null) {
+        signAllPublications()
+    }
+
+    coordinates(
+        groupId = "pw.binom",
+        artifactId = "tls",
+        version = version.toString(),
+    )
+
+    pom {
+        name.set("pw.binom.tls")
+        description.set(
+            "TLS for Kotlin Multiplatform on top of a self-built OpenSSL: " +
+                "hostname verification, mTLS, private CA trust, ALPN.",
+        )
+        url.set("https://github.com/caffeine-mgn/tls")
+        licenses {
+            license {
+                name.set("MIT")
+                url.set("https://opensource.org/licenses/MIT")
+            }
+        }
+        developers {
+            developer {
+                id.set("caffeine-mgn")
+                name.set("caffeine-mgn")
+                url.set("https://github.com/caffeine-mgn")
+            }
+        }
+        scm {
+            connection.set("scm:git:https://github.com/caffeine-mgn/tls.git")
+            developerConnection.set("scm:git:ssh://git@github.com/caffeine-mgn/tls.git")
+            url.set("https://github.com/caffeine-mgn/tls")
+        }
+    }
+}
