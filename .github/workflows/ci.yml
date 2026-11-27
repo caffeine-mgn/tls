@@ -123,13 +123,27 @@ jobs:
           # clang/sysroot в ~/.konan/dependencies. Компиляция метадаты для этого
           # НЕ подходит: такой задачи не существует в KMP-проекте.
           ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
-          # ⚠️ На macOS K/N 2.4.20 ставит компилятор в ~/.konan/kotlin-native-prebuilt-*,
-          # а ~/.konan/dependencies/ (там, где kn-clang ищет clang) создаётся
-          # ЛЕНИВО — только когда реально нужен тулчейн таргета. Поэтому здесь
-          # каталога может не быть, и `ls` на нём валит шаг из-за -e в pipefail.
-          # Смотрим оба места, но отсутствие не считаем ошибкой.
-          ls -d ~/.konan/* 2>/dev/null || true
-          find ~/.konan -maxdepth 4 -name clang -type f 2>/dev/null | head -5 || true
+
+          # ⚠️ Этого мало. kn-clang ищет clang в ~/.konan/dependencies/<llvm>, а
+          # задача downloadKonanToolchain качает туда только lldb (для профиля
+          # default зависимости macos_arm64 — это один lldb-4-macos). Сам LLVM
+          # входит в профиль 'user', который Gradle не запрашивает:
+          #   llvm.macos_arm64.user = llvm-21-aarch64-macos-essentials-97
+          # Поэтому докачиваем ровно этот архив сами — иначе сборка OpenSSL
+          # падает с 'No such file: .../llvm-21-aarch64-macos-essentials-97/bin/clang'.
+          KONAN_DIR="${HOME}/.konan"
+          LLVM_DIR="llvm-21-aarch64-macos-essentials-97"
+          if [ ! -x "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" ]; then
+            mkdir -p "${KONAN_DIR}/dependencies"
+            echo "качаю ${LLVM_DIR}..."
+            curl -fsSL \
+              "https://download.jetbrains.com/kotlin/native/${LLVM_DIR}.tar.gz" \
+              -o /tmp/llvm.tar.gz
+            tar -xzf /tmp/llvm.tar.gz -C "${KONAN_DIR}/dependencies"
+            rm -f /tmp/llvm.tar.gz
+          fi
+          echo "clang: ${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang"
+          "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" --version | head -2
 
       # Компилируем ВСЕ Apple-цели. Это ловит поломку mac-сборки на PR, а не в
       # момент релиза, где она стоит дорого.

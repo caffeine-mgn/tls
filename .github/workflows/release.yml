@@ -74,7 +74,19 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
-          find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
+          # kn-clang ищет clang в ~/.konan/dependencies/<llvm>, а K/N кладёт туда
+          # только lldb (профиль default). LLVM входит в профиль 'user' и
+          # докачивается вручную — иначе сборка OpenSSL падает с
+          # 'No such file: .../llvm-21-aarch64-macos-essentials-97/bin/clang'.
+          KONAN_DIR="${HOME}/.konan"
+          LLVM_DIR="llvm-21-aarch64-macos-essentials-97"
+          if [ ! -x "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" ]; then
+            mkdir -p "${KONAN_DIR}/dependencies"
+            curl -fsSL "https://download.jetbrains.com/kotlin/native/${LLVM_DIR}.tar.gz" -o /tmp/llvm.tar.gz
+            tar -xzf /tmp/llvm.tar.gz -C "${KONAN_DIR}/dependencies"
+            rm -f /tmp/llvm.tar.gz
+          fi
+          "${KONAN_DIR}/dependencies/${LLVM_DIR}/bin/clang" --version | head -2
 
       # Хостовые тесты: JVM + macOS-native. Оба пути к OpenSSL проверяются
       # (SSLEngine на JVM, BIO на нативе).
