@@ -4,14 +4,34 @@ import java.security.KeyFactory
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.cert.CertificateFactory
-import javax.net.ssl.KeyManagerFactory
-import javax.net.ssl.X509TrustManager
 import java.security.cert.X509Certificate as JdkCert
+import javax.net.ssl.KeyManager
+import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext as JdkSSLContext
-import javax.net.ssl.TrustManager as JdkTrustManager
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 actual class SSLContext internal constructor(
     private val jvmContext: JdkSSLContext,
+    /**
+     * Проверять ли hostname при рукопожатии. Хранится в контексте, потому что
+     * `SSLEngine` создаётся позже, в [clientSession], а параметры ему нужны до
+     * начала handshake.
+     */
+    private val verifyHostname: Boolean,
+    private val minProtocolVersion: TlsVersion,
+    private val applicationProtocols: List<String>,
+    /**
+     * Требовать клиентский сертификат (mTLS на стороне сервера).
+     *
+     * ⚠️ TrustManager сам по себе НЕ требует сертификат: он лишь проверяет
+     * предъявленный. Требование включается только `SSLEngine.needClientAuth`,
+     * без него сервер молча принимает клиента без сертификата — и весь mTLS
+     * превращается в декорацию.
+     */
+    private val requireClientAuth: Boolean = false,
 ) {
 
     actual fun clientSession(serverName: String, port: Int): SSLSession {
@@ -21,41 +41,154 @@ actual class SSLContext internal constructor(
             jvmContext.createSSLEngine()
         }
         engine.useClientMode = true
+        configureEngine(engine, serverName)
         return SSLSession(engine)
     }
 
     actual fun serverSession(): SSLSession {
         val engine = jvmContext.createSSLEngine()
         engine.useClientMode = false
+        configureEngine(engine, serverName = null)
         return SSLSession(engine)
     }
 
+    /**
+     * Общие параметры для engine.
+     *
+     * ⚠️ `endpointIdentificationAlgorithm = "HTTPS"` — это и есть проверка
+     * hostname на JVM. Без него `SSLEngine` сверяет только цепочку до CA и
+     * **не смотрит на имя**: сертификат на `evil.example`, подписанный настоящим
+     * CA, пройдёт как родной. Значение "HTTPS" здесь не про HTTP — это имя
+     * стандартного алгоритма сверки (RFC 2818), применимого к любому TLS.
+     */
+    private fun configureEngine(engine: SSLEngine, serverName: String?) {
+        val params = engine.sslParameters
+        params.setProtocols(protocolsFor(minProtocolVersion))
+        if (applicationProtocols.isNotEmpty()) {
+            try {
+                params.applicationProtocols = applicationProtocols.toTypedArray()
+            } catch (_: Throwable) {
+                // очень старый JDK без ALPN — не повод падать
+            }
+        }
+        if (verifyHostname && serverName != null && serverName.isNotEmpty()) {
+            params.endpointIdentificationAlgorithm = "HTTPS"
+        }
+        // ⚠️ needClientAuth ставится на САМИ параметры, а не на engine:
+        // присваивание `engine.sslParameters = params` перезаписывает режим
+        // клиентской аутентификации, и выставленный ранее `engine.needClientAuth`
+        // молча теряется — сервер перестаёт требовать сертификат, а mTLS
+        // превращается в декорацию. Именно на этом падал тест «без сертификата
+        // должен быть отказ».
+        if (requireClientAuth) {
+            params.needClientAuth = true
+        }
+        engine.sslParameters = params
+    }
+
+    private fun protocolsFor(min: TlsVersion): Array<String> = when (min) {
+        TlsVersion.TLS_1_2 -> arrayOf("TLSv1.2", "TLSv1.3")
+        TlsVersion.TLS_1_3 -> arrayOf("TLSv1.3")
+    }
+
     actual companion object {
-        actual fun client(trustAll: Boolean): SSLContext {
+
+        actual fun client(trustAll: Boolean): SSLContext =
+            client(ClientTlsConfig(trustAll = trustAll))
+
+        actual fun client(config: ClientTlsConfig): SSLContext {
             val ctx = JdkSSLContext.getInstance("TLS")
-            val tm: Array<JdkTrustManager>? = if (trustAll) arrayOf(TrustAllManager) else null
-            ctx.init(null, tm, null)
-            return SSLContext(ctx)
+            val trustManagers: Array<TrustManager>? = when {
+                config.trustAll -> arrayOf(TrustAllManager)
+                config.trustedCertificates.isNotEmpty() -> {
+                    // Приватный CA: собираем KeyStore из переданных DER. Именно это
+                    // позволяет проверять hostname против самоподписанного серта —
+                    // с trustAll проверка имени отключена, и тест на несовпадение
+                    // имён был бы бессмысленным.
+                    val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+                    ks.load(null, null)
+                    config.trustedCertificates.forEachIndexed { i, der ->
+                        val cert = CertificateFactory.getInstance("X.509")
+                            .generateCertificate(der.inputStream()) as JdkCert
+                        ks.setCertificateEntry("trusted-$i", cert)
+                    }
+                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                    tmf.init(ks)
+                    tmf.trustManagers
+                }
+                else -> null
+            }
+            val keyManagers: Array<KeyManager>? = config.clientCertificate
+                ?.let { keyManagersFor(it).keyManagers }
+            ctx.init(keyManagers, trustManagers, null)
+            return SSLContext(
+                jvmContext = ctx,
+                verifyHostname = config.effectiveVerifyHostname,
+                minProtocolVersion = config.minProtocolVersion,
+                applicationProtocols = config.applicationProtocols,
+            )
         }
 
-        actual fun server(certChainDer: List<ByteArray>, privateKeyDer: ByteArray): SSLContext {
-            require(certChainDer.isNotEmpty()) { "certChainDer must not be empty" }
-            val certFactory = CertificateFactory.getInstance("X.509")
-            val certs: List<JdkCert> = certChainDer.map {
-                certFactory.generateCertificate(it.inputStream()) as JdkCert
-            }
-            val key = decodePrivateKey(privateKeyDer)
+        actual fun server(certChainDer: List<ByteArray>, privateKeyDer: ByteArray): SSLContext =
+            server(ServerTlsConfig(certChainDer, privateKeyDer))
 
+        actual fun server(config: ServerTlsConfig): SSLContext {
+            val certs = config.certChainDer.map { der ->
+                CertificateFactory.getInstance("X.509")
+                    .generateCertificate(der.inputStream()) as JdkCert
+            }
+            val key = decodePrivateKey(config.privateKeyDer)
+            val kmf = keyManagersFor(certs, key)
+
+            // mTLS: доверять клиентским сертификатам. Пустой список — системное
+            // хранилище (для тестов против самоподписанного клиента передаётся его DER).
+            val trustManagers: Array<TrustManager>? = when {
+                !config.requireClientCertificate -> null
+                config.trustedClientIssuers.isEmpty() -> {
+                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                    tmf.init(null as KeyStore?)
+                    tmf.trustManagers
+                }
+                else -> {
+                    val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+                    ks.load(null, null)
+                    config.trustedClientIssuers.forEachIndexed { i, der ->
+                        val cert = CertificateFactory.getInstance("X.509")
+                            .generateCertificate(der.inputStream()) as JdkCert
+                        ks.setCertificateEntry("client-ca-$i", cert)
+                    }
+                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                    tmf.init(ks)
+                    tmf.trustManagers
+                }
+            }
+
+            val ctx = JdkSSLContext.getInstance("TLS")
+            ctx.init(kmf.keyManagers, trustManagers, null)
+            return SSLContext(
+                jvmContext = ctx,
+                verifyHostname = false,
+                minProtocolVersion = config.minProtocolVersion,
+                applicationProtocols = config.applicationProtocols,
+                requireClientAuth = config.requireClientCertificate,
+            )
+        }
+
+        private fun keyManagersFor(cert: ClientCertificate): KeyManagerFactory {
+            val certs = cert.certChainDer.map { der ->
+                CertificateFactory.getInstance("X.509")
+                    .generateCertificate(der.inputStream()) as JdkCert
+            }
+            return keyManagersFor(certs, decodePrivateKey(cert.privateKeyDer))
+        }
+
+        private fun keyManagersFor(certs: List<JdkCert>, key: PrivateKey): KeyManagerFactory {
             val ks = KeyStore.getInstance(KeyStore.getDefaultType())
             ks.load(null, null)
             ks.setKeyEntry("alias", key, null, certs.toTypedArray())
-
             val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             kmf.init(ks, null)
-
-            val ctx = JdkSSLContext.getInstance("TLS")
-            ctx.init(kmf.keyManagers, null, null)
-            return SSLContext(ctx)
+            return kmf
         }
     }
 }

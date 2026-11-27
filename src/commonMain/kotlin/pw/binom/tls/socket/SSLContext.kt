@@ -15,7 +15,10 @@ package pw.binom.tls.socket
  */
 expect class SSLContext {
 
-    /** Open a client session. The [serverName] is sent as SNI; [port] is for SNI too (-1 if unknown). */
+    /**
+     * Open a client session. The [serverName] is sent as SNI **and** is the name
+     * verified against the certificate (unless hostname verification is off).
+     */
     fun clientSession(serverName: String, port: Int = -1): SSLSession
 
     /** Open a server session. */
@@ -27,8 +30,15 @@ expect class SSLContext {
          * accepted without verification — **never use in production**. The default
          * uses the system trust store (JVM) or OpenSSL's default CA bundle
          * (`/etc/ssl/certs/ca-certificates.crt` etc. on Linux).
+         *
+         * ⚠️ Начиная с этой версии **включена проверка hostname**: сертификат,
+         * выписанный на чужой домен, больше не принимается. Это исправление
+         * дыры, при которой валидная цепочка от чужого имени считалась своей.
          */
         fun client(trustAll: Boolean = false): SSLContext
+
+        /** Client context with full configuration (mTLS, ALPN, версия, hostname). */
+        fun client(config: ClientTlsConfig): SSLContext
 
         /**
          * Server-side [SSLContext].
@@ -37,5 +47,8 @@ expect class SSLContext {
          * @param privateKeyDer DER-encoded private key (PKCS#8). Both RSA and EC are supported.
          */
         fun server(certChainDer: List<ByteArray>, privateKeyDer: ByteArray): SSLContext
+
+        /** Server context with full configuration (mTLS обязательный/опциональный). */
+        fun server(config: ServerTlsConfig): SSLContext
     }
 }

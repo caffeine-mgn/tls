@@ -52,6 +52,139 @@ int pw_SSL_set_tlsext_host_name(SSL *s, const char *name) {
     return SSL_set_tlsext_host_name(s, name);
 }
 
+// ---------------------------------------------------------------------------
+// Hostname verification (RFC 6125).
+//
+// SSL_VERIFY_PEER проверяет только ЦЕПОЧКУ до доверенного CA и НЕ смотрит на
+// имя в сертификате. Без SSL_set1_host валидный сертификат, выписанный на
+// чужой домен, принимается как родной — то есть защита от подмены сервера
+// отсутствует. X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS запрещает "частичные"
+// подстановки вида `f*.example.com`, которые OpenSSL по умолчанию допускает.
+//
+// Возвращает 1 при успехе, 0 — при ошибке (несовпадение, битый параметр).
+// Проверка выполняется ВНУТРИ рукопожатия: при несовпадении handshake падает
+// с ошибкой верификации, а не молча продолжается.
+// X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS объявлен в openssl/x509v3.h, которого нет
+// в списке headers (тянуть его в cinterop — лишние зависимости парсинга).
+// Значение стабильно с OpenSSL 1.0.2: 0x4.
+#ifndef PW_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+#define PW_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS 0x4
+#endif
+
+int pw_SSL_set1_host(SSL *s, const char *hostname) {
+    X509_VERIFY_PARAM *param = SSL_get0_param(s);
+    if (param == NULL) return 0;
+    if (X509_VERIFY_PARAM_set1_host(param, hostname, 0) != 1) return 0;
+    X509_VERIFY_PARAM_set_hostflags(param, PW_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// mTLS: клиентский сертификат и требование сертификата от клиента.
+//
+// SSL_CTX_set_verify с SSL_VERIFY_FAIL_IF_NO_PEER_CERT — единственный способ
+// потребовать клиентский сертификат ОБЯЗАТЕЛЬНО. Без этого флага сервер
+// принимает соединение и без сертификата (SSL_VERIFY_PEER лишь «спрашивает»).
+void pw_SSL_CTX_set_verify_mtls(SSL_CTX *ctx, int require_client_cert) {
+    int mode = SSL_VERIFY_PEER;
+    if (require_client_cert) mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    SSL_CTX_set_verify(ctx, mode, pw_noop_verify_cb);
+}
+
+// Прикрепить к контексту доверенные CA клиентских сертификатов (DER).
+// Пустой/нулевой список означает системное хранилище — вызывается отдельно.
+int pw_SSL_CTX_add_trusted_client_ca(SSL_CTX *ctx, const unsigned char *der, long long len) {
+    const unsigned char *p = der;
+    X509 *cert = d2i_X509(NULL, &p, len);
+    if (cert == NULL) return 0;
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (store == NULL) { X509_free(cert); return 0; }
+    int ok = X509_STORE_add_cert(store, cert);
+    X509_free(cert);
+    return ok == 1 ? 1 : 0;
+}
+
+// Установить минимальную версию протокола. TLS ниже 1.2 в 2024+ уже небезопасен,
+// но исторические SIP-транки иногда требуют именно её — поэтому параметром.
+int pw_SSL_CTX_set_min_proto_version(SSL_CTX *ctx, int version) {
+    return SSL_CTX_set_min_proto_version(ctx, version);
+}
+
+// ALPN: список в формате wire (length-prefixed). Нужен для SIP-over-TLS, где
+// клиент и сервер договариваются о "sip/2.0".
+int pw_SSL_CTX_set_alpn_protos_call(SSL_CTX *ctx, const unsigned char *protos, unsigned int len) {
+    return SSL_CTX_set_alpn_protos(ctx, protos, len);
+}
+
+// malloc/free нужны генератору тестовых сертов. <stdlib.h> сознательно не
+// добавляем в headers: headerFilter=openssl/** его всё равно отфильтрует, а
+// объявление прототипов достаточно и не тянет системные зависимости в парсер.
+void *malloc(size_t size);
+void free(void *ptr);
+
+// ---------------------------------------------------------------------------
+// Генерация самоподписанного сертификата для ТЕСТОВ (native actual
+// TestCertificateGenerator). Нужна только тестам, но живёт в том же cinterop,
+// потому что отдельный cinterop ради тестовой утилиты — лишняя сущность.
+//
+// Возвращает 1 при успехе. Результат в DER: *cert_out/*cert_len, *key_out/*key_len.
+// Память освобождать через pw_free_buf.
+void *pw_generate_self_signed(const char *cn, long long serial,
+                              unsigned char **cert_out, long long *cert_len,
+                              unsigned char **key_out, long long *key_len) {
+    EVP_PKEY *pkey = NULL;
+    X509 *x509 = NULL;
+    void *result = NULL;
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (kctx == NULL) goto cleanup;
+    if (EVP_PKEY_keygen_init(kctx) <= 0) goto cleanup;
+    if (EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) <= 0) goto cleanup;
+    if (EVP_PKEY_keygen(kctx, &pkey) <= 0) goto cleanup;
+
+    x509 = X509_new();
+    if (x509 == NULL) goto cleanup;
+    ASN1_INTEGER_set(X509_get_serialNumber(x509), (long)serial);
+    X509_gmtime_adj(X509_getm_notBefore(x509), 0);
+    X509_gmtime_adj(X509_getm_notAfter(x509), 3153600000L); // 100 лет
+    X509_set_pubkey(x509, pkey);
+
+    X509_NAME *name = X509_get_subject_name(x509);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               (const unsigned char *) cn, -1, -1, 0);
+    X509_set_issuer_name(x509, name);
+    if (X509_sign(x509, pkey, EVP_sha256()) <= 0) goto cleanup;
+
+    // сертификат в DER
+    int clen = i2d_X509(x509, NULL);
+    if (clen <= 0) goto cleanup;
+    unsigned char *cbuf = (unsigned char *) malloc((size_t) clen);
+    if (cbuf == NULL) goto cleanup;
+    unsigned char *cp = cbuf;
+    i2d_X509(x509, &cp);
+
+    // ключ в PKCS#8 DER
+    int klen = i2d_PrivateKey(pkey, NULL);
+    if (klen <= 0) { free(cbuf); goto cleanup; }
+    unsigned char *kbuf = (unsigned char *) malloc((size_t) klen);
+    if (kbuf == NULL) { free(cbuf); goto cleanup; }
+    unsigned char *kp = kbuf;
+    i2d_PrivateKey(pkey, &kp);
+
+    *cert_out = cbuf; *cert_len = clen;
+    *key_out = kbuf; *key_len = klen;
+    result = (void *) 1;
+
+cleanup:
+    if (kctx != NULL) EVP_PKEY_CTX_free(kctx);
+    if (x509 != NULL) X509_free(x509);
+    if (pkey != NULL) EVP_PKEY_free(pkey);
+    return result;
+}
+
+void pw_free_buf(unsigned char *p) {
+    if (p != NULL) free(p);
+}
+
 // Export the stderr pointer so Kotlin can use it.
 // (Removed: the FILE* type pulls in <stdio.h> on every target, and
 // the cross-platform stdio.h definitions break cinterop parsing

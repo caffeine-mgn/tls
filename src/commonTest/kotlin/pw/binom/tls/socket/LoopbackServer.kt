@@ -43,18 +43,32 @@ class LoopbackServer internal constructor(
 
 class LoopbackSocket internal constructor(
     private val socket: Socket,
+    /**
+     * Селектор, которым открыт этот сокет.
+     *
+     * ⚠️ Закрывать обязательно. `loopbackConnect` создаёт свой `SelectorManager`
+     * на каждое соединение, и если его не закрыть, он занимает поток из
+     * `Dispatchers.Default` навсегда. Пул по умолчанию = числу ядер (здесь 8),
+     * поэтому после ~8 незакрытых соединений все потоки заняты селекторами и
+     * следующее TCP-соединение виснет навсегда — тест «просто не заканчивается»,
+     * без ошибки и без таймаута. Именно это и случилось, когда тестов стало
+     * больше: поодиночке всё проходило, вместе — зависало.
+     */
+    private val selector: SelectorManager? = null,
 ) : AutoCloseable {
     fun source(): Source = socket.openReadChannel().asSource().buffered()
     fun sink(): Sink = socket.openWriteChannel(autoFlush = true).asSink().buffered()
     override fun close() {
         socket.close()
+        selector?.close()
     }
 }
 
 suspend fun loopbackConnect(host: String = "127.0.0.1", port: Int): LoopbackSocket {
     val selector = SelectorManager()
     val socket: Socket = aSocket(selector).tcp().connect(host, port)
-    return LoopbackSocket(socket)
+    // селектор передаём в сокет: его закроют вместе с соединением
+    return LoopbackSocket(socket, selector)
 }
 
 suspend fun loopbackServer(): LoopbackServer {
