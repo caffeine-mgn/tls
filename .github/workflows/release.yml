@@ -70,44 +70,19 @@ jobs:
       # ⚠️ Прогрев тулчейна Kotlin/Native: kn-clang ждёт clang в
       # ~/.konan/dependencies/, а на чистом раннере его нет — сборка OpenSSL
       # падает с 'No such file or directory: .../llvm-21-aarch64-macos-.../clang'.
+      # ⚠️ Прогрев K/N-дистрибуции. Сам LLVM качать НЕ надо: на macOS clang
+      # берётся из Xcode (см. AppleClangFallback в buildSrc — плагин указывает
+      # на dev-LLVM, которого JetBrains не публикует, поэтому для Apple-хоста
+      # подставляется системный clang через xcrun). Именно здесь это и
+      # проверяется: если xcrun перестанет находить clang, шаг упадёт сразу,
+      # а не через десять минут сборки OpenSSL.
       - name: Warm up Kotlin/Native toolchain
         run: |
           set -euo pipefail
-          # 1) Ставим K/N-дистрибуцию (её же выберет сборка).
           ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
-
-          # 2) kn-clang ищет clang в ~/.konan/dependencies/<llvm>, но задача
-          # downloadKonanToolchain кладёт туда только lldb: для macos_arm64
-          # профиль default — это один lldb-4-macos. LLVM сидит в профиле 'user'
-          # (llvm.macos_arm64.user), который Gradle не запрашивает.
-          #
-          # Имя каталога ЗАВИСИТ ОТ ВЕРСИИ K/N, поэтому не хардкодим: читаем
-          # llvm.macos_arm64.user из konan.properties той дистрибуции, что реально
-          # поставилась. С захардкоженным именем шаг падал на 404 при другом
-          # KONAN_VERSION — проверено на живом раннере.
-          PROPS=$(find "${HOME}/.konan" -maxdepth 3 -name konan.properties -path "*kotlin-native-prebuilt-macos*" | head -1)
-          if [ -z "$PROPS" ]; then
-            echo "ERROR: konan.properties не найден в ~/.konan"
-            ls -la "${HOME}/.konan" || true
-            exit 1
-          fi
-          echo "konan.properties: $PROPS"
-          LLVM_DIR=$(grep -E '^llvm\.macos_arm64\.user[[:space:]]*=' "$PROPS" | head -1 | sed 's/.*=[[:space:]]*//' | tr -d '\r')
-          if [ -z "$LLVM_DIR" ]; then
-            echo "ERROR: llvm.macos_arm64.user не найден в $PROPS"
-            grep -E '^llvm\.macos_arm64' "$PROPS" || true
-            exit 1
-          fi
-          echo "LLVM для macos_arm64: $LLVM_DIR"
-
-          if [ ! -x "${HOME}/.konan/dependencies/${LLVM_DIR}/bin/clang" ]; then
-            mkdir -p "${HOME}/.konan/dependencies"
-            curl -fsSL "https://download.jetbrains.com/kotlin/native/${LLVM_DIR}.tar.gz" \
-              -o /tmp/llvm.tar.gz
-            tar -xzf /tmp/llvm.tar.gz -C "${HOME}/.konan/dependencies"
-            rm -f /tmp/llvm.tar.gz
-          fi
-          "${HOME}/.konan/dependencies/${LLVM_DIR}/bin/clang" --version | head -2
+          echo "xcode developer dir: $(xcode-select -p)"
+          echo "clang: $(xcrun -f clang)"
+          "$(xcrun -f clang)" --version | head -2
 
       # Хостовые тесты: JVM + macOS-native. Оба пути к OpenSSL проверяются
       # (SSLEngine на JVM, BIO на нативе).

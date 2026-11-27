@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.konan.target.Family
 import org.jetbrains.kotlin.konan.target.HostManager
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import pw.binom.kotlin.clang.KnClangExtension
+import pw.binom.tls.gradle.AppleClangFallback
 import pw.binom.tls.gradle.OpenSSLBuildTask
 import pw.binom.tls.gradle.OpenSslBuildGuard
 import java.io.File
@@ -142,8 +143,16 @@ data class OpenSSLToolchain(
 
 fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
     val tc = knClang.toolchain(kt)
-    val llvmBin = tc.archiver.parentFile
-    val ranlib = File(llvmBin, "llvm-ranlib" + if (tc.archiver.name.endsWith(".exe")) ".exe" else "")
+    // ⚠️ На Apple-хосте плагин указывает на dev-LLVM, которого JetBrains не
+    // публикует (llvm-21-aarch64-macos-dev-97 -> 404). Подставляем clang из
+    // активного Xcode — подробности в AppleClangFallback.
+    val (compiler, cxxCompiler, archiver) = AppleClangFallback.fixCompilerPaths(
+        tc.compiler,
+        tc.cxxCompiler,
+        tc.archiver,
+    )
+    val llvmBin = archiver.parentFile
+    val ranlib = File(llvmBin, "llvm-ranlib" + if (archiver.name.endsWith(".exe")) ".exe" else "")
     val extra = mutableListOf("-std=gnu17")
     // The K/N Linux sysroots ship glibc 2.19/2.25, where `strcasecmp_l` and
     // friends are only declared under POSIX-2008 feature macros (OpenSSL's
@@ -153,9 +162,9 @@ fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
     if (kt.family == Family.LINUX) extra += "-D_GNU_SOURCE"
     val cflags = (extra + tc.cFlags).joinToString(" ")
     val env = mapOf(
-        "CC" to tc.compiler.absolutePath,
-        "CXX" to tc.cxxCompiler.absolutePath,
-        "AR" to tc.archiver.absolutePath,
+        "CC" to compiler.absolutePath,
+        "CXX" to cxxCompiler.absolutePath,
+        "AR" to archiver.absolutePath,
         "RANLIB" to (if (ranlib.exists()) ranlib.absolutePath else "ranlib"),
     )
     return OpenSSLToolchain(opensslConfigureName(kt), cflags, env)
