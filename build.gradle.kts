@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.konan.target.HostManager
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import pw.binom.kotlin.clang.KnClangExtension
 import pw.binom.tls.gradle.AppleClangFallback
+import pw.binom.tls.gradle.CFlagsUtil
 import pw.binom.tls.gradle.OpenSSLBuildTask
 import pw.binom.tls.gradle.OpenSslBuildGuard
 import java.io.File
@@ -154,13 +155,25 @@ fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
     val llvmBin = archiver.parentFile
     val ranlib = File(llvmBin, "llvm-ranlib" + if (archiver.name.endsWith(".exe")) ".exe" else "")
     val extra = mutableListOf("-std=gnu17")
+    // ⚠️ iOS: OpenSSL-конфиги `ios64-cross` / `iossimulator-xcrun` подставляют
+    // `-isysroot /SDKs/` — захардкоженный путь, которого не существует. В
+    // результате clang находит свои заголовки, но не системные:
+    //   .../lib/clang/21/include/inttypes.h:24:15: fatal error: 'inttypes.h' file not found
+    // Настоящий SDK приходит от kn-clang как `--sysroot=<Xcode .../iPhoneOS*.sdk>`,
+    // и его достаточно. Правка только для Apple: на linux/mingw/android такого
+    // флага нет, и трогать их незачем.
+    val cleanedCFlags = if (KonanFamily.isApple(kt.name)) {
+        CFlagsUtil.stripIsysroot(tc.cFlags)
+    } else {
+        tc.cFlags
+    }
     // The K/N Linux sysroots ship glibc 2.19/2.25, where `strcasecmp_l` and
     // friends are only declared under POSIX-2008 feature macros (OpenSSL's
     // linux config relies on the newer host glibc declaring them by default).
     // Android's bionic must NOT see `_GNU_SOURCE`: it makes OpenSSL pick the
     // GNU `char *strerror_r` while bionic returns `int`.
     if (kt.family == Family.LINUX) extra += "-D_GNU_SOURCE"
-    val cflags = (extra + tc.cFlags).joinToString(" ")
+    val cflags = (extra + cleanedCFlags).joinToString(" ")
     val env = mapOf(
         "CC" to compiler.absolutePath,
         "CXX" to cxxCompiler.absolutePath,
