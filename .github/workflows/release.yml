@@ -67,6 +67,15 @@ jobs:
           fi
           gpg --list-secret-keys --with-colons | grep -q '^sec' && echo "GPG key imported"
 
+      # ⚠️ Прогрев тулчейна Kotlin/Native: kn-clang ждёт clang в
+      # ~/.konan/dependencies/, а на чистом раннере его нет — сборка OpenSSL
+      # падает с 'No such file or directory: .../llvm-21-aarch64-macos-.../clang'.
+      - name: Warm up Kotlin/Native toolchain
+        run: |
+          set -euo pipefail
+          ./gradlew :compileKotlinMacosArm64Metadata --stacktrace || true
+          find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
+
       # Хостовые тесты: JVM + macOS-native. Оба пути к OpenSSL проверяются
       # (SSLEngine на JVM, BIO на нативе).
       - name: Run host tests (JVM + macOS native)

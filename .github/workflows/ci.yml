@@ -108,6 +108,21 @@ jobs:
       - name: Install build prerequisites
         run: brew install perl 2>/dev/null || true
 
+      # ⚠️ Прогрев тулчейна Kotlin/Native ПЕРЕД сборкой OpenSSL.
+      #
+      # kn-clang берёт путь к clang из konan.properties выбранной K/N-дистрибуции
+      # и ожидает его в ~/.konan/dependencies/. На чистом раннере этих
+      # зависимостей ещё нет: первая же сборка OpenSSL падает с
+      #   /bin/sh: ~/.konan/dependencies/llvm-21-aarch64-macos-essentials-97/bin/clang: No such file
+      # make: *** [build_libs] Error 2
+      # Компиляция любой задачи Kotlin/Native материализует тулчейн заранее.
+      - name: Warm up Kotlin/Native toolchain
+        run: |
+          set -euo pipefail
+          ./gradlew :compileKotlinMacosArm64Metadata --stacktrace || true
+          ls ~/.konan/dependencies/ | head -20
+          find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
+
       # Компилируем ВСЕ Apple-цели. Это ловит поломку mac-сборки на PR, а не в
       # момент релиза, где она стоит дорого.
       - name: Compile every Apple target
