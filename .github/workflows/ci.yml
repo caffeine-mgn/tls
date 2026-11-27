@@ -119,7 +119,10 @@ jobs:
       - name: Warm up Kotlin/Native toolchain
         run: |
           set -euo pipefail
-          ./gradlew :compileKotlinMacosArm64Metadata --stacktrace || true
+          # downloadKonanToolchain<Target> — ровно та задача, которая материализует
+          # clang/sysroot в ~/.konan/dependencies. Компиляция метадаты для этого
+          # НЕ подходит: такой задачи не существует в KMP-проекте.
+          ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
           ls ~/.konan/dependencies/ | head -20
           find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
 

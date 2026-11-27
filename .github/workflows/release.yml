@@ -73,7 +73,7 @@ jobs:
       - name: Warm up Kotlin/Native toolchain
         run: |
           set -euo pipefail
-          ./gradlew :compileKotlinMacosArm64Metadata --stacktrace || true
+          ./gradlew downloadKonanToolchainMacos_arm64 --stacktrace
           find ~/.konan/dependencies -maxdepth 3 -name clang -type f | head -5
 
       # Хостовые тесты: JVM + macOS-native. Оба пути к OpenSSL проверяются
