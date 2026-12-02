@@ -425,9 +425,23 @@ kotlin.targets.withType<org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarge
             if (targetName.startsWith("linux") &&
                 System.getProperty("os.name").lowercase().contains("mac")
             ) {
+                /*
+                 * ⚠️ `asFile.absolutePath` здесь НЕДОСТАТОЧЕН: macOS-диск
+                 * регистронезависим, но регистр в пути сохраняется — в логе
+                 * линкера был `/Users/subochev/work/...`, тогда как реальный
+                 * каталог `/Users/subochev/WORK/...`. Проверка существования
+                 * проходит (HFS+/APFS не различают регистр), а ld.lld,
+                 * получая строку, ищет литерально и не находит.
+                 *
+                 * Регистр приводим к фактическому: берём canonical path от
+                 * файла, который File уже разрешил.
+                 */
+                fun realPath(f: java.io.File): String =
+                    runCatching { f.canonicalFile.absolutePath }.getOrElse { f.absolutePath }
+
                 linkerOpts(
-                    opensslBuild.get().libssl.get().asFile.absolutePath,
-                    opensslBuild.get().libcrypto.get().asFile.absolutePath,
+                    realPath(opensslBuild.get().libssl.get().asFile),
+                    realPath(opensslBuild.get().libcrypto.get().asFile),
                 )
             }
         } else {
