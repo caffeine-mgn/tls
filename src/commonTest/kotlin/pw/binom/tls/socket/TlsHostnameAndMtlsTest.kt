@@ -96,10 +96,6 @@ class TlsHostnameAndMtlsTest {
          * Ошибка не врёт — врёт догадка о её причине.
          */
         val err = result.exceptionOrNull()
-        if (!result.isSuccess) {
-            println("[TRUSTALL] FAILED: ${err?.javaClass?.name}: ${err?.message}")
-            err?.printStackTrace()
-        }
         assertTrue(result.isSuccess, "trustAll обязан пропускать любое имя: $err")
     }
 
