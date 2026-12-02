@@ -20,9 +20,19 @@ class TlsConnectionKotlinxIoTest {
             "got ${got.toList()}",
         )
 
+        /*
+         * ⚠️ `readByteArray()` БЕЗ аргумента читает до EOF и на незакрытом
+         * Buffer висит вечно: Buffer — не файл, конца у него нет. Именно это
+         * валило CI: тест «проходил» локально на прогретом JIT за секунды, а
+         * на раннере стоял три минуты до таймаута Gradle.
+         *
+         * Читаем ровно столько, сколько записали. Буфер — и Source, и Sink
+         * одновременно, поэтому «осушение» делается чтением известного
+         * количества байт, а не до конца.
+         */
         sink.write(byteArrayOf(10, 20, 30), 0, 3)
         sink.flush()
-        val drained = sink.readByteArray()
+        val drained = sink.readByteArray(3)
         assertTrue(drained.contentEqualsCommon(byteArrayOf(10, 20, 30)), "drained ${drained.toList()}")
     }
 
