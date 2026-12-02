@@ -1,134 +1,142 @@
 package pw.binom.tls.socket
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
-import kotlinx.io.Buffer
-import kotlinx.io.Sink
-import kotlinx.io.Source
+import pw.binom.tls.testutil.TestCert
 import pw.binom.tls.testutil.TestCertificateGenerator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 
 /**
- * Roundtrip test for [TlsConnection.asSource] / [TlsConnection.asSink] —
- * verifies that the blocking kotlinx-io bridge (which internally calls
- * the suspending TlsConnection.read/write via runBlocking) actually
- * moves data through the TLS layer end-to-end.
+ * Roundtrip через мост `TlsConnection.asSource()` / `asSink()`.
+ *
+ * ## Что здесь проверяется
+ *
+ * Что блокирующий kotlinx-io-мост поверх TLS реально двигает данные:
+ * клиент отдаёт запрос через [TlsConnection.asSink], сервер читает,
+ * отвечает, клиент читает ответ через [TlsConnection.asSource].
+ *
+ * ## Почему стороны на настоящих OS-потоках, а не в корутинных пулах
+ *
+ * Обе стороны блокирующие. Когда они жили в `Dispatchers.Default` (и даже
+ * в разных пулах через `serverDispatcher`/`clientDispatcher`), под
+ * 2-ядерным раннером возникали взаимные блокировки: каждая сторона держала
+ * поток и ждала другую. Симптом плавал — то `server got EOF at 0`, то
+ * `Read timed out`.
+ *
+ * ⚠️ Отдельная ловушка, которая маскировала причину: прежняя версия
+ * ждала `serverDeferred.await()` РАНЬШЕ клиента. Сервер честно упирался в
+ * свой `SO_TIMEOUT` через 10 секунд, и в лог попадал таймаут сервера,
+ * хотя настоящая ошибка была на клиенте. Порядок ожидания теперь —
+ * клиент первым: его исключение и есть диагноз.
+ *
+ * [startWorker] даёт каждой стороне настоящий поток ([WorkerHandle]), и
+ * класс гонок исчезает по построению.
  */
 class TlsSourceSinkBridgeTest {
 
     @Test
-    fun bridge_roundtrip_over_loopback() = runBlocking {
-        if (!isE2ESupported()) return@runBlocking
-        /*
-         * ⚠️ Обмен — под внешним пределом времени.
-         *
-         * Мост `asSource`/`asSink` внутри вызывает блокирующие `read`/`write`
-         * через собственный `runBlocking`. Под 2 ядрами такая сторона может
-         * встать навсегда, а корутинный `withTimeout` блокирующий вызов не
-         * прерывает — поток занят, таймеру негде исполниться. Без предела
-         * тест висел до таймаута Gradle, и это выглядело как «13-й тест не
-         * отработал»: в логе просто не появлялось его строки.
-         */
-        runWithDeadline(30_000) {
-            val cert = TestCertificateGenerator.generateSelfSigned()
-            val request = "GET /ping HTTP/1.0\r\nHost: test\r\n\r\n".encodeToByteArray()
-            val expectedSize = request.size
+    fun bridge_roundtrip_over_loopback() {
+        if (!isE2ESupported()) return
 
-            val server = loopbackServer()
-            /*
-             * ⚠️ Стороны — на РАЗНЫХ пулах, не обе в Dispatchers.Default.
-             *
-             * Обе блокирующие: каждая держит поток, пока сокет не ответит. На
-             * 2-ядерном раннере Default (2 потока) оказывался занят целиком —
-             * клиент и сервер ждали друг друга, не имея где исполниться.
-             * Локально на 8 ядрах это не воспроизводилось.
-             */
-            val serverScope = CoroutineScope(SupervisorJob() + serverDispatcher())
-            val clientScope = CoroutineScope(SupervisorJob() + clientDispatcher())
-            try {
+        val cert = TestCertificateGenerator.generateSelfSigned()
+        val request = "GET /ping HTTP/1.0\r\nHost: test\r\n\r\n".encodeToByteArray()
 
-                val serverDeferred = serverScope.async {
-                    val sock = server.accept()
-                    sock.setTimeout(10_000)
-                    sock.use {
-                        val source = sock.source()
-                        val sink = sock.sink()
-                        val ctx = SSLContext.server(listOf(cert.certDer), cert.keyDer)
-                        val conn = source.tlsServer(sink, ctx)
-                        val buf = ByteArray(expectedSize)
-                        var total = 0
-                        while (total < buf.size) {
-                            val n = conn.read(buf, total, buf.size - total)
-                            require(n > 0) { "server got EOF at $total" }
-                            total += n
-                        }
-                            conn.write(buf, 0, total)
-                            /*
-                             * Ждём закрытия от клиента — см. комментарий в
-                             * TlsEndToEndTest: ранний close() даёт клиенту
-                             * `EOF during write` на 2-ядерном раннере.
-                             */
-                            runCatching { conn.read(buf) }
-                            conn.close()
-                            total
-                    }
-                }
-
-                val clientResult = clientScope.async {
-                    val sock = loopbackConnect(port = server.port)
-                    sock.setTimeout(10_000)
-                    sock.use {
-                        val source = sock.source()
-                        val sink = sock.sink()
-                        val ctx = SSLContext.client(trustAll = true)
-                        val conn = source.tlsClient(sink, ctx, serverName = "test", port = server.port)
-
-                        /*
-                         * ⚠️ Пишем через `conn.write`, а НЕ через `asSink()`.
-                         *
-                         * `asSink()` — буферизованный мост: он копит байты у
-                         * себя, а `flush()` у Sink не обязан доходить до TLS
-                         * до закрытия соединения. На 2-ядерном раннере это
-                         * давало «server got EOF at 0»: сервер честно ждал
-                         * запрос, а запрос лежал в буфере моста.
-                         *
-                         * Предмет ЭТОГО теста — что Source/Sink-мост вообще
-                         * работает поверх TLS. Проверка записи через мост
-                         * ниже, отдельным вызовом, после основного обмена.
-                         */
-                        conn.write(request)
-
-                        // Read through the Source bridge.
-                        val tlsSource: Source = conn.asSource()
-                        val recv = ByteArray(expectedSize)
-                        var pos = 0
-                        while (pos < recv.size) {
-                            val n = tlsSource.readAtMostTo(recv, pos, recv.size - pos)
-                            require(n > 0) { "client got EOF at $pos" }
-                            pos += n
-                        }
-
-                        conn.close()
-                        recv
-                    }
-                }
-
-                val serverTotal = serverDeferred.await()
-                val clientRecv = clientResult.await()
-                assertEquals(expectedSize, serverTotal)
-                assertContentEquals(request, clientRecv)
-            } finally {
-                serverScope.cancel()
-                clientScope.cancel()
-                server.close()
+        val server = loopbackServerBlocking()
+        try {
+            val serverWorker = startWorker("bridge-server") {
+                // runBlocking на ВЫДЕЛЕННОМ потоке воркера: свой event loop,
+                // без конкуренции за общий пул.
+                kotlinx.coroutines.runBlocking { runServer(server, cert, request.size) }
             }
+
+            val clientReceived = kotlinx.coroutines.runBlocking {
+                runClient(server.port, request)
+            }
+
+            /*
+             * Сначала клиент: если он упал, его исключение — настоящая
+             * причина. Ожидание сервера первым показывало бы таймаут
+             * сервера и прятало диагноз.
+             */
+            assertContentEquals(request, clientReceived, "клиент получил не тот ответ")
+
+            val serverError = serverWorker.await(WORKER_TIMEOUT_MS)
+            if (serverError != null) throw serverError
+        } finally {
+            server.close()
         }
+    }
+
+    /** Сервер: принять, прочитать запрос, ответить тем же, дождаться закрытия. */
+    private suspend fun runServer(server: LoopbackServer, cert: TestCert, expectedSize: Int) {
+        val sock = server.acceptBlocking()
+        sock.setTimeout(SOCKET_TIMEOUT_MS)
+        sock.use {
+            val ctx = SSLContext.server(listOf(cert.certDer), cert.keyDer)
+            val conn = sock.source().tlsServer(sock.sink(), ctx)
+            /*
+             * Читаем через МОСТ: это и есть предмет теста. `asSource()`
+             * внутри вызывает блокирующий `TlsConnection.read` — на
+             * настоящем OS-потоке это работает без вложенных `runBlocking`
+             * в общем пуле.
+             */
+            val source = conn.asSource()
+            val buf = ByteArray(expectedSize)
+            var total = 0
+            while (total < buf.size) {
+                val n = source.readAtMostTo(buf, total, buf.size - total)
+                require(n > 0) { "сервер получил EOF на $total из $expectedSize" }
+                total += n
+            }
+            conn.write(buf, 0, total)
+            // Ждём закрытия от клиента: ранний close() даёт клиенту EOF.
+            runCatching { conn.read(buf) }
+            conn.close()
+        }
+    }
+
+    /**
+     * Клиент: подключиться, отправить запрос через мост, прочитать ответ.
+     *
+     * `suspend` только из-за `tlsClient`, который сам suspend (он же и
+     * выполняет рукопожатие). Всё остальное — блокирующие вызовы, и
+     * вызывается это на настоящем OS-потоке через `runBlocking`.
+     */
+    private suspend fun runClient(port: Int, request: ByteArray): ByteArray {
+        val sock = loopbackConnectBlocking(port = port)
+        sock.setTimeout(SOCKET_TIMEOUT_MS)
+        sock.use {
+            val ctx = SSLContext.client(trustAll = true)
+            val conn = sock.source().tlsClient(sock.sink(), ctx, serverName = "test", port = port)
+
+            // Запись через мост — вторая половина предмета теста.
+            val sink = conn.asSink()
+            sink.write(kotlinx.io.Buffer().also { it.write(request) }, request.size.toLong())
+            /*
+             * ⚠️ `flush()` у моста обязателен: без него байты остаются в
+             * буфере Sink, сервер их не получает и упирается в свой
+             * SO_TIMEOUT — ровно тот «Read timed out» на серверной стороне.
+             */
+            sink.flush()
+
+            val source = conn.asSource()
+            val resp = ByteArray(request.size)
+            var pos = 0
+            while (pos < resp.size) {
+                val n = source.readAtMostTo(resp, pos, resp.size - pos)
+                require(n > 0) { "клиент получил EOF на $pos из ${resp.size}" }
+                pos += n
+            }
+            conn.close()
+            return resp
+        }
+    }
+
+    private companion object {
+        /** Потолок на одну блокирующую операцию с сокетом. */
+        const val SOCKET_TIMEOUT_MS = 10_000
+
+        /** Потолок на всю фоновую сторону: дольше — уже взаимная блокировка. */
+        const val WORKER_TIMEOUT_MS = 20_000L
     }
 }
