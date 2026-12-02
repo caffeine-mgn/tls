@@ -48,19 +48,43 @@ class TlsSourceSinkBridgeTest {
                 kotlinx.coroutines.runBlocking { runServer(server, cert, request.size) }
             }
 
-            val clientReceived = kotlinx.coroutines.runBlocking {
-                runClient(server.port, request)
+            /*
+             * ⚠️ Собираем ошибки ОБЕИХ сторон, прежде чем что-то утверждать.
+             *
+             * Порядок здесь — не вкусовщина. Прежняя версия ждала сервер
+             * первым и показывала его таймаут вместо ошибки клиента. Я
+             * переставил на «клиент первым» — и получил обратное: клиент
+             * видел EOF на 0 байт, а настоящая ошибка сервера (который этот
+             * EOF и произвёл) оставалась невидимой. Оба варианта прячут
+             * диагноз, потому что одна сторона падает ИЗ-ЗА другой.
+             */
+            var clientReceived: ByteArray? = null
+            var clientError: Throwable? = null
+            try {
+                clientReceived = kotlinx.coroutines.runBlocking {
+                    runClient(server.port, request)
+                }
+            } catch (e: Throwable) {
+                clientError = e
             }
 
-            /*
-             * Сначала клиент: если он упал, его исключение — настоящая
-             * причина. Ожидание сервера первым показывало бы таймаут
-             * сервера и прятало диагноз.
-             */
-            assertContentEquals(request, clientReceived, "клиент получил не тот ответ")
-
             val serverError = serverWorker.await(WORKER_TIMEOUT_MS)
-            if (serverError != null) throw serverError
+
+            if (clientError != null || serverError != null) {
+                val msg = buildString {
+                    append("roundtrip не состоялся.")
+                    append("\n  клиент: ")
+                    append(clientError?.let { "${it::class.simpleName}: ${it.message}" } ?: "успех")
+                    append("\n  сервер: ")
+                    append(serverError?.let { "${it::class.simpleName}: ${it.message}" } ?: "успех")
+                }
+                val ex = AssertionError(msg)
+                clientError?.let { ex.addSuppressed(it) }
+                serverError?.let { ex.addSuppressed(it) }
+                throw ex
+            }
+
+            assertContentEquals(request, clientReceived, "клиент получил не тот ответ")
         } finally {
             server.close()
         }

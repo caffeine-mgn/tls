@@ -134,6 +134,27 @@ actual class SSLSession internal constructor(
          * рукопожатие вставало, собеседник видел EOF, тест падал то
          * «транспорт закрыт», то по таймауту.
          */
+        /*
+         * ⚠️ Вход рукопожатия — ПОСТОЯННЫЙ netIn, а не локальный буфер.
+         *
+         * Это и был дефект, из-за которого мост падал на второй итерации.
+         * При TLS 1.3 клиент шлёт `Finished` и первые прикладные данные
+         * ОДНОЙ пачкой. Сервер читает эту пачку в локальный буфер, разбирает
+         * `Finished`, рукопожатие объявляется завершённым — и функция
+         * возвращается. Остаток (уже расшифрованный `AppData`) умирает вместе
+         * с локальной переменной: следующий `readApp` смотрит в нетронутый
+         * `netIn`, видит пустоту и ждёт байты, которых собеседник уже не
+         * пошлёт. Снаружи это «сервер ничего не получил» + таймаут у клиента.
+         *
+         * На итерации 0 этого не случалось: клиент шёл по полному
+         * рукопожатию, и данные приезжали отдельной записью. Поэтому дефект
+         * выглядел как флак «второго соединения» и не воспроизводился на
+         * быстрой машине.
+         *
+         * Инвариант `netIn` («flip» — режим чтения, когда в нём лежат
+         * неразобранные байты) при этом сохраняется: рукопожатие живёт до
+         * первого `readApp`, и никто другой `netIn` в это время не трогает.
+         */
         val hsIn = ByteBuffer.allocate(packetBufSize * 2)
         hsIn.flip()
         val hsApp = ByteBuffer.allocate(appBufSize)
@@ -225,6 +246,7 @@ actual class SSLSession internal constructor(
                 javax.net.ssl.SSLEngineResult.HandshakeStatus.FINISHED -> {
                     flushOut()
                     verifyPeerHostnameAfterHandshake()
+                    carryOverHandshakeInput(hsIn)
                     return
                 }
 
@@ -236,6 +258,7 @@ actual class SSLSession internal constructor(
                 javax.net.ssl.SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING -> {
                     flushOut()
                     verifyPeerHostnameAfterHandshake()
+                    carryOverHandshakeInput(hsIn)
                     return
                 }
 
@@ -250,6 +273,40 @@ actual class SSLSession internal constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Переносит неразобранный остаток рукопожатия в постоянный [netIn].
+     *
+     * ## Зачем
+     *
+     * При TLS 1.3 клиент отправляет `Finished` и первые прикладные данные
+     * ОДНОЙ пачкой. Сервер читает пачку в локальный буфер фазы рукопожатия,
+     * разбирает `Finished`, объявляет рукопожатие завершённым и выходит из
+     * функции. Остаток (уже лежащий в `hsIn` `AppData`) умирал вместе с
+     * локальной переменной, а следующий `readApp` смотрел в нетронутый
+     * `netIn`, видел пустоту и ждал байты, которых собеседник уже не
+     * пришлёт. Снаружи: «сервер не получил запрос» + таймаут у клиента.
+     *
+     * На первом соединении этого не случалось — там клиент шёл полным
+     * рукопожатием и данные приезжали отдельной записью. Поэтому дефект
+     * выглядел как флак «второго соединения».
+     *
+     * ## Почему именно так
+     *
+     * `hsIn` — heap-буфер (нужен `.array()` в цикле приёма), а `netIn` —
+     * direct. Копируем через временный массив и оставляем `netIn` в режиме
+     * чтения: ровно тот инвариант, которого ждёт `readApp`.
+     */
+    private fun carryOverHandshakeInput(hsIn: ByteBuffer) {
+        val leftover = hsIn.remaining()
+        netIn.clear()
+        if (leftover > 0) {
+            val tmp = ByteArray(leftover)
+            hsIn.get(tmp, 0, leftover)
+            netIn.put(tmp, 0, leftover)
+        }
+        netIn.flip()
     }
 
     actual fun writeApp(src: ByteArray, offset: Int, length: Int): SSLStatus {
