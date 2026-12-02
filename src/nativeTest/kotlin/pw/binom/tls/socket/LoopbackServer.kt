@@ -53,6 +53,15 @@ actual class LoopbackServer actual constructor() : AutoCloseable {
         return LoopbackSocket(socket, selector)
     }
 
+    /**
+     * Натив: блокирующий accept.
+     *
+     * Тесты на нативе идут одним потоком и корутинного планировщика не имеют,
+     * поэтому `acceptBlocking` обязана быть настоящей, а не заглушкой.
+     */
+    actual fun acceptBlocking(): LoopbackSocket =
+        kotlinx.coroutines.runBlocking { accept() }
+
     actual override fun close() {
         runCatching { serverSocket.close() }
         runCatching { selector.close() }

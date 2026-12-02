@@ -28,6 +28,11 @@ actual class SSLContext internal constructor(
      * `createSSLEngine(host, port)` в части JDK подставляет его нестабильно.
      */
     private val serverName: String? = null,
+    /**
+     * Держатель ожидаемого имени, разделяемый с [HostnameCheckingTrustManager].
+     * Свой на каждый контекст.
+     */
+    private val hostnameHolder: java.util.concurrent.atomic.AtomicReference<String?>? = null,
     private val minProtocolVersion: TlsVersion,
     private val applicationProtocols: List<String>,
     /**
@@ -49,6 +54,10 @@ actual class SSLContext internal constructor(
         }
         engine.useClientMode = true
         configureEngine(engine, serverName)
+        if (verifyHostname) {
+            hostnameHolder?.set(serverName)
+
+        }
         /*
          * ⚠️ Явная проверка имени — не дублирование, а необходимость.
          *
@@ -140,10 +149,39 @@ actual class SSLContext internal constructor(
             }
             val keyManagers: Array<KeyManager>? = config.clientCertificate
                 ?.let { keyManagersFor(it).keyManagers }
-            ctx.init(keyManagers, trustManagers, null)
+            /*
+             * ⚠️ Сверка имени — в TrustManager, а не «когда-нибудь потом».
+             *
+             * JSSE с `endpointIdentificationAlgorithm = "HTTPS"` НЕ сверяет
+             * имя, если сертификат уже доверен как якорь в truststore —
+             * типичный случай приватного CA и тестов. Проверка, повешенная
+             * на `peerCertificates` после рукопожатия, тоже оказалась
+             * нестабильной: под нехваткой потоков её момент не наступал, и
+             * рукопожатие с чужим именем молча считалось успешным (fail-open
+             * в проверке безопасности).
+             *
+             * TrustManager же вызывается JSSE ВСЕГДА и ровно один раз на
+             * цепочку — до того, как рукопожатие завершится.
+             */
+            /*
+             * ⚠️ Держатель имени — СВОЙ на каждый контекст, не общий.
+             *
+             * Общий (в companion) затирался между контекстами: два клиента с
+             * разными именами перебивали друг другу ожидание, а в тестах
+             * `trustAll` обнулял его для соседнего сценария. Отсюда «проверка
+             * то работает, то нет» и падающий `hostname match is accepted`.
+             */
+            val hostnameHolder = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val effectiveTrust = if (config.effectiveVerifyHostname && trustManagers != null) {
+                trustManagers.map { HostnameCheckingTrustManager(it, hostnameHolder) }.toTypedArray()
+            } else {
+                trustManagers
+            }
+            ctx.init(keyManagers, effectiveTrust, null)
             return SSLContext(
                 jvmContext = ctx,
                 verifyHostname = config.effectiveVerifyHostname,
+                hostnameHolder = hostnameHolder,
                 minProtocolVersion = config.minProtocolVersion,
                 applicationProtocols = config.applicationProtocols,
             )
@@ -234,4 +272,88 @@ private object TrustAllManager : X509TrustManager {
     override fun checkClientTrusted(chain: Array<out JdkCert>?, authType: String?) {}
     override fun checkServerTrusted(chain: Array<out JdkCert>?, authType: String?) {}
     override fun getAcceptedIssuers(): Array<JdkCert> = emptyArray()
+}
+
+/**
+ * TrustManager, который вдобавок сверяет имя из сертификата с ожидаемым.
+ *
+ * Зачем отдельный класс: JSSE пропускает проверку имени, когда сертификат
+ * является доверенным якорем в truststore (приватный CA, тесты). Внутренняя
+ * сверка `endpointIdentificationAlgorithm = "HTTPS"` в этом случае не
+ * выполняется, и рукопожатие с ЧУЖИМ именем проходит как успешное — это
+ * fail-open в проверке безопасности, то есть худший из возможных исходов.
+ *
+ * TrustManager вызывается всегда и ровно один раз на цепочку, поэтому
+ * проверка здесь детерминирована.
+ */
+private class HostnameCheckingTrustManager(
+    private val delegate: TrustManager,
+    private val expectedHostname: java.util.concurrent.atomic.AtomicReference<String?>,
+) : javax.net.ssl.X509TrustManager {
+
+    override fun checkClientTrusted(chain: Array<out JdkCert>?, authType: String?) {
+        (delegate as? javax.net.ssl.X509TrustManager)?.checkClientTrusted(chain, authType)
+            ?: throw java.security.cert.CertificateException("неподдерживаемый TrustManager")
+    }
+
+    override fun checkServerTrusted(chain: Array<out JdkCert>?, authType: String?) {
+        (delegate as? javax.net.ssl.X509TrustManager)?.checkServerTrusted(chain, authType)
+            ?: throw java.security.cert.CertificateException("неподдерживаемый TrustManager")
+
+        /*
+         * Имя не задано — это ошибка конфигурации, а НЕ повод пропустить.
+         *
+         * Раньше здесь стоял `return`: при `expected == null` проверка молча
+         * отключалась, и рукопожатие с чужим именем проходило как успешное
+         * (fail-open). Именно это давало флак «mismatch иногда PASSED».
+         */
+        val expected = expectedHostname.get() ?: throw java.security.cert.CertificateException(
+            "проверка имени включена, но ожидаемое имя не задано",
+        )
+        val leaf = chain?.firstOrNull() ?: throw java.security.cert.CertificateException(
+            "цепочка сертификатов пуста",
+        )
+        if (!hostnameMatches(expected, leaf)) {
+            throw java.security.cert.CertificateException(
+                "сертификат выписан не на '$expected' — проверка имени не пройдена",
+            )
+        }
+    }
+
+    override fun getAcceptedIssuers(): Array<JdkCert> =
+        (delegate as? javax.net.ssl.X509TrustManager)?.acceptedIssuers ?: emptyArray()
+
+    /** RFC 6125: SAN dNSName в приоритете, CN — только если SAN отсутствует. */
+    private fun hostnameMatches(expected: String, cert: JdkCert): Boolean {
+        val names = mutableListOf<String>()
+        runCatching {
+            cert.subjectAlternativeNames?.forEach { entry ->
+                if (entry.size >= 2 && (entry[0] == 2 || entry[0] == 7)) {
+                    (entry[1] as? String)?.let { names += it }
+                }
+            }
+        }
+        if (names.isEmpty()) {
+            runCatching {
+                cert.subjectX500Principal.name
+                    .split(",")
+                    .firstOrNull { it.trim().startsWith("CN=") }
+                    ?.substringAfter("CN=")
+                    ?.let { names += it.trim() }
+            }
+        }
+        return names.any { matchesPattern(expected, it) }
+    }
+
+    /** Совпадение с учётом одного левого wildcard-сегмента. */
+    private fun matchesPattern(host: String, pattern: String): Boolean {
+        val h = host.lowercase()
+        val p = pattern.lowercase()
+        if (p == h) return true
+        if (!p.startsWith("*.")) return false
+        val suffix = p.substring(1)
+        if (!h.endsWith(suffix)) return false
+        val prefix = h.dropLast(suffix.length)
+        return prefix.isNotEmpty() && !prefix.contains('.')
+    }
 }

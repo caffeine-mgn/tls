@@ -24,6 +24,9 @@ actual class SSLSession internal constructor(
 
     private var hostnameChecked = false
 
+    /** Предел итераций рукопожатия: защита от вечного цикла. */
+    private val MAX_HANDSHAKE_ITERATIONS = 4096
+
     actual enum class State { OK, WANT_READ, WANT_WRITE, CLOSED, ERROR }
 
     private val packetBufSize = engine.session.packetBufferSize.coerceAtLeast(1024)
@@ -93,6 +96,159 @@ actual class SSLSession internal constructor(
         netIn.flip()
         tryUnwrap()
         return accepted
+    }
+
+    /**
+     * Доводит рукопожатие до конца, гоняя байты через [net].
+     *
+     * Цикл простой и намеренно «глупый»: пока статус WANT_READ/WANT_WRITE —
+     * отдаём накопленное в транспорт и/или подкладываем принятое. Именно
+     * этого не хватало: без явной фазы первый `write` приложения уходил в
+     * WANT_READ, читал из сети и блокировался на данных, которых собеседник
+     * ещё не послал, — тупик по построению.
+     */
+    /**
+     * Доводит рукопожатие до конца, гоняя байты через [net].
+     *
+     * ## Почему локальные буферы, а не `netOut`/`netIn`
+     *
+     * У полей класса есть ЖЁСТКИЕ инварианты режимов (`netOut` после
+     * `readNet` всегда в режиме записи, `appOut` — только после `flip`).
+     * Первая версия этого метода переиспользовала их и поломала инварианты:
+     * `wrap` получал буфер не в том режиме и молча отдавал 0 байт, а
+     * `NEED_WRAP` без отдачи принимался за аварию. Рукопожатие падало на
+     * первом же шаге клиента.
+     *
+     * Локальные буферы этой фазы ни с чем не пересекаются: рукопожатие —
+     * отдельный этап жизни соединения, и его буферы живут только здесь.
+     */
+    actual fun handshake(net: HandshakeIo) {
+        engine.beginHandshake()
+
+        val hsOut = ByteBuffer.allocateDirect(packetBufSize * 2)
+        /*
+         * ⚠️ `hsIn` живёт В РЕЖИМЕ ЧТЕНИЯ между итерациями и НЕ очищается
+         * вслепую. TLS-запись может прийти по частям: `unwrap` съедает
+         * сколько смог, остаток обязан дождаться следующего вызова. Прежняя
+         * версия делала `clear()` на каждой итерации и теряла этот остаток —
+         * рукопожатие вставало, собеседник видел EOF, тест падал то
+         * «транспорт закрыт», то по таймауту.
+         */
+        val hsIn = ByteBuffer.allocate(packetBufSize * 2)
+        hsIn.flip()
+        val hsApp = ByteBuffer.allocate(appBufSize)
+        // Источник для wrap в фазе рукопожатия ВСЕГДА пуст: прикладных
+        // данных ещё нет, wrap производит только служебные записи.
+        val noApp = ByteBuffer.allocate(0)
+
+        fun flushOut() {
+            hsOut.flip()
+            while (hsOut.hasRemaining()) {
+                val tmp = ByteArray(hsOut.remaining())
+                val n = hsOut.remaining()
+                hsOut.get(tmp, 0, n)
+                var off = 0
+                while (off < n) {
+                    val sent = net.send(tmp, off, n - off)
+                    if (sent <= 0) throw TlsProtocolException("транспорт не принимает данные рукопожатия")
+                    off += sent
+                }
+            }
+            hsOut.clear()
+        }
+
+        var iterations = 0
+        while (true) {
+            if (iterations++ > MAX_HANDSHAKE_ITERATIONS) {
+                throw TlsProtocolException(
+                    "рукопожатие не завершилось за $MAX_HANDSHAKE_ITERATIONS итераций",
+                )
+            }
+            when (engine.handshakeStatus) {
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_WRAP -> {
+                    flushOut()
+                    hsOut.clear()
+                    val r = engine.wrap(noApp, hsOut)
+                    if (r.status == SSLEngineResult.Status.CLOSED) {
+                        throw TlsProtocolException("движок закрыт во время рукопожатия")
+                    }
+                    /*
+                     * Прогресс обязателен: если wrap не произвёл байт и не
+                     * сменил статус, дальше будет вечное вращение.
+                     */
+                    if (r.bytesProduced() == 0 && engine.handshakeStatus ==
+                        javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_WRAP
+                    ) {
+                        throw TlsProtocolException("рукопожатие застряло на NEED_WRAP без прогресса")
+                    }
+                    flushOut()
+                }
+
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> {
+                    flushOut()
+                    // Дочитываем ТОЛЬКО когда в буфере действительно пусто.
+                    if (!hsIn.hasRemaining()) {
+                        hsIn.clear()
+                        val n = net.receive(hsIn.array(), 0, hsIn.capacity())
+                        if (n <= 0) throw TlsProtocolException("транспорт закрыт во время рукопожатия")
+                        hsIn.position(0)
+                        hsIn.limit(n)
+                    }
+                    hsApp.clear()
+                    val before = hsIn.remaining()
+                    val r = engine.unwrap(hsIn, hsApp)
+                    if (r.status == SSLEngineResult.Status.CLOSED) {
+                        throw TlsProtocolException("собеседник закрыл соединение во время рукопожатия")
+                    }
+                    if (r.status == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
+                        /*
+                         * Запись пришла не целиком: дочитываем остаток, не
+                         * трогая уже принятые байты.
+                         */
+                        hsIn.compact()
+                        val n = net.receive(hsIn.array(), hsIn.position(), hsIn.remaining())
+                        if (n <= 0) throw TlsProtocolException("транспорт закрыт во время рукопожатия")
+                        hsIn.position(hsIn.position() + n)
+                        hsIn.flip()
+                    }
+                    flushOut()
+                }
+
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_TASK -> {
+                    while (true) {
+                        val task = engine.delegatedTask ?: break
+                        task.run()
+                    }
+                }
+
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.FINISHED -> {
+                    flushOut()
+                    verifyPeerHostnameAfterHandshake()
+                    return
+                }
+
+                /*
+                 * NOT_HANDSHAKING после beginHandshake означает, что
+                 * рукопожатие уже завершено (движок отдал FINISHED на прошлой
+                 * итерации) либо не требует обмена. Проверяем и выходим.
+                 */
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING -> {
+                    flushOut()
+                    verifyPeerHostnameAfterHandshake()
+                    return
+                }
+
+                javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_UNWRAP_AGAIN -> {
+                    // Данные уже в движке — просто продолжаем разбор.
+                    hsApp.clear()
+                    val r = engine.unwrap(hsIn, hsApp)
+                    if (r.status == SSLEngineResult.Status.CLOSED) {
+                        throw TlsProtocolException("собеседник закрыл соединение во время рукопожатия")
+                    }
+                    flushOut()
+                }
+            }
+        }
     }
 
     actual fun writeApp(src: ByteArray, offset: Int, length: Int): SSLStatus {
@@ -205,9 +361,40 @@ actual class SSLSession internal constructor(
             engine.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
         } catch (_: Throwable) {
             null
+        } ?: return   // сертификат ещё не пришёл — проверять нечего
+        hostnameChecked = true
+        if (!hostnameMatches(expectedHostname, peer)) {
+            throw TLSHandshakeException(
+                "сертификат выписан не на '$expectedHostname' — проверка имени не пройдена",
+            )
+        }
+    }
+
+    /**
+     * Проверка имени ПОСЛЕ завершённого рукопожатия — fail-closed.
+     *
+     * ⚠️ Корень остаточного флака был здесь. [verifyHostnameOnce] при
+     * отсутствии сертификата молча выходил (`?: return`), оставляя
+     * `hostnameChecked = false`. Сертификата же может не быть ВООБЩЕ: при
+     * TLS session resumption сервер не присылает Certificate, и JSSE не зовёт
+     * TrustManager. Проверка тогда не выполнялась никогда, а соединение с
+     * ЧУЖИМ именем считалось успешным — то самое «mismatch иногда PASSED».
+     *
+     * Здесь рукопожатие уже завершено, поэтому отсутствие сертификата —
+     * не «ещё не пришёл», а «проверить невозможно»: это отказ.
+     *
+     * Возобновлённую сессию покрывает `peerCertificates`: JSSE отдаёт
+     * сертификаты из кэша сессии, так что имя проверяется и в этом случае.
+     */
+    actual fun verifyPeerHostnameAfterHandshake() {
+        if (expectedHostname.isNullOrEmpty() || hostnameChecked) return
+        val peer = try {
+            engine.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
+        } catch (_: Throwable) {
+            null
         } ?: throw TLSHandshakeException(
-            "рукопожатие состоялось, но сертификат собеседника недоступен — " +
-                "проверить имя '$expectedHostname' невозможно",
+            "рукопожатие завершено, но сертификат собеседника недоступен — " +
+                "проверить имя '$expectedHostname' невозможно (fail-closed)",
         )
         hostnameChecked = true
         if (!hostnameMatches(expectedHostname, peer)) {

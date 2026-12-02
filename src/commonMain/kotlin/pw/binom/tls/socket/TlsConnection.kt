@@ -23,6 +23,20 @@ class TlsConnection internal constructor(
         }
         try {
             while (true) {
+                /*
+                 * ⚠️ Проверка имени — на КАЖДОЙ итерации, а не только в ветке OK.
+                 *
+                 * Прежняя попытка повесить её на «успешно прочитали данные»
+                 * оказалась бесполезной: в сценарии отказа сервер присылает
+                 * alert и закрывается, до ветки OK дело не доходит, проверка
+                 * не выполняется — и рукопожатие с чужим именем считается
+                 * успешным. Это fail-open в проверке безопасности, то есть
+                 * худший из возможных исходов.
+                 *
+                 * Метод идемпотентен (сработает один раз), а пока сертификат
+                 * собеседника не пришёл — просто ничего не делает.
+                 */
+                session.verifyPeerHostname()
                 drainToTransport()
                 val status = session.readApp(dst, offset, length)
                 when (status.state) {
@@ -34,26 +48,72 @@ class TlsConnection internal constructor(
                          */
                         runCatching { session.verifyPeerHostname() }
                             .onFailure { throw it }
-                        return status.bytes
+                        /*
+                         * ⚠️ OK с нулём байт — это НЕ конец потока.
+                         *
+                         * `readApp` возвращает OK(0), когда движок распаковал
+                         * ноль прикладных байт: пришли служебные записи
+                         * (session ticket, key update), либо запись ещё не
+                         * собралась целиком. Прежний код отдавал этот 0
+                         * вызывающему, и тот справедливо считал его EOF:
+                         * «клиент получил EOF на 0 из 34».
+                         *
+                         * Настоящий EOF приходит состоянием CLOSED (или
+                         * нулём от readNet при живом движке). Поэтому здесь
+                         * честно идём читать из сети дальше.
+                         */
+                        if (status.bytes > 0) return status.bytes
+                        /*
+                         * Прикладных байт нет — но это ещё не конец потока:
+                         * движок мог разобрать служебные записи (session
+                         * ticket, key update). Идём за данными в сеть.
+                         *
+                         * ⚠️ Признак конца потока — ТОЛЬКО явный обрыв
+                         * транспорта (readNet вернул 0 при живом движке).
+                         * Отдавать 0 по любому другому поводу нельзя: для
+                         * вызывающего 0 — это EOF, и он справедливо
+                         * прекращает чтение («клиент получил EOF на 0 из 34»).
+                         */
+                        val n = readNet()
+                        if (n == 0 && !lastNetWasFull) {
+                            /*
+                             * Транспорт закрыт. Но в движке могут оставаться
+                             * уже распакованные байты — дочитываем их и
+                             * отдаём, если они есть.
+                             */
+                            val tail = session.readApp(dst, offset, length)
+                            if (tail.state == SSLSession.State.OK && tail.bytes > 0) return tail.bytes
+                            return 0
+                        }
                     }
-                    SSLSession.State.CLOSED -> return 0
+                    SSLSession.State.CLOSED -> {
+                        return 0
+                    }
                     SSLSession.State.ERROR -> throw TlsProtocolException("read error")
                     SSLSession.State.WANT_READ -> {
                         drainToTransport()
                         val n = readNet()
-                        if (n == 0 && lastNetWasFull) {
+                        if (n == 0 && lastNetWasFull && overflowDrains < MAX_OVERFLOW_DRAINS) {
                             /*
                              * Буфер приёма был полон — это не EOF. Забираем
                              * распакованное приложение (оно освободит место)
                              * и продолжаем цикл.
+                             *
+                             * ⚠️ Счётчик обязателен: если разгрузка не даёт
+                             * ни байта, `continue` крутится бесконечно. На
+                             * медленном раннере это выглядело как зависание
+                             * теста до таймаута Gradle (TlsEndToEndTest).
                              */
+                            overflowDrains++
                             lastNetWasFull = false
                             val drained = session.readApp(dst, offset, length)
                             if (drained.state == SSLSession.State.OK && drained.bytes > 0) {
+                                overflowDrains = 0
                                 return drained.bytes
                             }
                             continue
                         }
+                        overflowDrains = 0
                         if (n == 0) {
                             /*
                              * ⚠️ EOF от собеседника — это НЕ авария, а конец
@@ -74,7 +134,9 @@ class TlsConnection internal constructor(
                             val retry = session.readApp(dst, offset, length)
                             when (retry.state) {
                                 SSLSession.State.OK -> return retry.bytes
-                                SSLSession.State.CLOSED -> return 0
+                                SSLSession.State.CLOSED -> {
+                        return 0
+                    }
                                 else -> return 0
                             }
                         }
@@ -102,6 +164,7 @@ class TlsConnection internal constructor(
             var iter = 0
             while (remaining > 0) {
                 iter++
+                session.verifyPeerHostname()
                 if (iter > 200) error("TLS write: stuck after $iter iterations")
                 drainToTransport()
                 val status = session.writeApp(src, pos, remaining)
@@ -118,11 +181,13 @@ class TlsConnection internal constructor(
                     SSLSession.State.WANT_READ -> {
                         drainToTransport()
                         val n = readNet()
-                        if (n == 0 && lastNetWasFull) {
+                        if (n == 0 && lastNetWasFull && overflowDrains < MAX_OVERFLOW_DRAINS) {
                             // Буфер полон — не EOF: разгружаем приложение и крутимся дальше.
+                            overflowDrains++
                             lastNetWasFull = false
                             continue
                         }
+                        overflowDrains = 0
                         if (n == 0) throw TlsProtocolException("EOF during write")
                     }
                     SSLSession.State.WANT_WRITE -> { /* will drain on next iter */ }
@@ -219,6 +284,15 @@ class TlsConnection internal constructor(
      */
     private var lastNetWasFull = false
 
+    /**
+     * Сколько раз подряд разрешено «разгрузить переполнение» без прогресса.
+     *
+     * Без предела цикл `continue` превращается в вечное вращение: разгрузка
+     * не даёт байт, счётчик не растёт, условие всегда истинно. На раннере это
+     * выглядело как зависание до таймаута Gradle.
+     */
+    private var overflowDrains = 0
+
     private fun drainToTransport() {
         while (true) {
             val n = session.readNet(netBuf, 0, netBuf.size)
@@ -239,7 +313,57 @@ class TlsConnection internal constructor(
 
     private companion object {
         private const val NET_BUF_SIZE = 16 * 1024
+
+        /** Предел холостых разгрузок переполненного буфера приёма. */
+        private const val MAX_OVERFLOW_DRAINS = 8
     }
 }
 
 class TlsProtocolException(message: String) : RuntimeException(message)
+
+internal object TlsConnectionFactory {
+        /**
+     * Создать соединение, СНАЧАЛА выполнив рукопожатие.
+     *
+     * ⚠️ Раньше рукопожатия как фазы не было: обмен шёл лениво, внутри
+     * первого `write`/`read`. Из-за этого `tlsConnect` возвращался
+     * «успешно», не установив соединение, отказ аутентификации вылезал
+     * позже в произвольном месте, а проверка имени зависела от того, кто
+     * первым успел сделать `read`. На раннере это давало то `EOF during
+     * write`, то таймаут, то «mismatch прошёл».
+     *
+     * Теперь после возврата из этой функции либо соединение установлено
+     * и сертификат проверен, либо брошено исключение.
+     */
+fun handshaken(
+        session: SSLSession,
+        source: Source,
+        sink: Sink,
+        handshake: (HandshakeIo) -> Unit,
+    ): TlsConnection {
+        // Свой буфер приёма: у объекта-фабрики нет состояния соединения.
+        val readBuf = Buffer()
+        handshake(object : HandshakeIo {
+            override fun send(src: ByteArray, offset: Int, length: Int): Int {
+                // Контракт `send`: транспорт принимает всё или сообщает о
+                // закрытии. Частичная запись в Sink невозможна — он
+                // блокирующий и пишет до конца.
+                sink.write(src, offset, length)
+                sink.flush()
+                return length
+            }
+
+            override fun receive(dst: ByteArray, offset: Int, length: Int): Int {
+                readBuf.clear()
+                val n = source.readAtMostTo(readBuf, length.toLong())
+                if (n <= 0L) return 0
+                val read = n.toInt()
+                readBuf.readAtMostTo(dst, offset, read)
+                return read
+            }
+        })
+        return TlsConnection(session, source, sink)
+    }
+}
+
+

@@ -32,6 +32,8 @@ actual class LoopbackServer actual constructor() : AutoCloseable {
 
     actual val port: Int get() = serverSocket.localPort
 
+    actual fun acceptBlocking(): LoopbackSocket = LoopbackSocket(serverSocket.accept())
+
     actual suspend fun accept(): LoopbackSocket {
         serverSocket.soTimeout = 10_000
         val socket = serverSocket.accept()
@@ -75,6 +77,64 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
  */
 actual fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher =
     kotlinx.coroutines.Dispatchers.IO
+
+/**
+ * JVM: отдельный пул под клиентскую сторону теста.
+ *
+ * Тоже `Dispatchers.IO`, но НЕ тот же поток, что у сервера: обе стороны
+ * блокирующие, и если посадить их на один поток, на 2-ядерном раннере они
+ * душат друг друга (клиент ждёт ответа сервера, сервер не получает времени).
+ */
+actual fun clientDispatcher(): kotlinx.coroutines.CoroutineDispatcher =
+    kotlinx.coroutines.Dispatchers.IO
+
+/**
+ * Жёсткий предел времени на блокирующий suspend-сценарий.
+ *
+ * ⚠️ `withTimeout` здесь бесполезен: вызов блокирующий, поток занят,
+ * suspend-точки внутри нет — таймеру негде исполниться. Именно на этом
+ * CI висел по 3 минуты вместо падения за 20 секунд.
+ *
+ * Поэтому сценарий уходит в отдельный поток, а вызывающий ждёт результат с
+ * лимитом. Не уложился — получает внятное исключение, а не зависание.
+ */
+actual fun <T> runWithDeadline(timeoutMs: Long, body: suspend () -> T): T {
+    val future = java.util.concurrent.CompletableFuture<Result<T>>()
+    val thread = Thread {
+        future.complete(runCatching { kotlinx.coroutines.runBlocking { body() } })
+    }
+    thread.isDaemon = true
+    thread.name = "tls-test-deadline"
+    thread.start()
+    val result = try {
+        future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        throw IllegalStateException(
+            "сценарий не завершился за $timeoutMs мс — зависание в блокирующем вызове",
+        )
+    }
+    return result.getOrThrow()
+}
+
+/**
+ * Блокирующее подключение к loopback — без корутин.
+ *
+ * Пара к [LoopbackServer.acceptBlocking]: тесты на настоящих OS-потоках не
+ * имеют планировщика и не могут вызывать `suspend`-функции.
+ */
+actual fun loopbackConnectBlocking(host: String, port: Int): LoopbackSocket {
+    val socket = Socket()
+    socket.tcpNoDelay = true
+    socket.connect(InetSocketAddress(host, port), 5_000)
+    return LoopbackSocket(socket)
+}
+
+/** Блокирующее создание сервера — без корутин. */
+actual fun loopbackServerBlocking(): LoopbackServer {
+    val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+    serverSocket.reuseAddress = true
+    return LoopbackServer(serverSocket)
+}
 
 actual suspend fun loopbackServer(): LoopbackServer {
     val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
@@ -144,3 +204,35 @@ private fun BufferedOutputStream.asKotlinxSink(): Sink = object : RawSink {
 }.buffered()
 
 private const val BUFFER_SIZE = 16 * 1024
+
+/** JVM: настоящий поток с фиксацией результата. */
+private class JvmWorkerHandle(
+    private val thread: Thread,
+    private val failure: java.util.concurrent.atomic.AtomicReference<Throwable?>,
+    private val done: java.util.concurrent.CountDownLatch,
+) : pw.binom.tls.socket.WorkerHandle {
+    override fun await(timeoutMs: Long): Throwable? {
+        if (!done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            throw IllegalStateException("работа не завершилась за $timeoutMs мс")
+        }
+        return failure.get()
+    }
+}
+
+actual fun startWorker(name: String, body: () -> Unit): WorkerHandle {
+    val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+    val done = java.util.concurrent.CountDownLatch(1)
+    val thread = Thread {
+        try {
+            body()
+        } catch (e: Throwable) {
+            failure.set(e)
+        } finally {
+            done.countDown()
+        }
+    }
+    thread.isDaemon = true
+    thread.name = name
+    thread.start()
+    return JvmWorkerHandle(thread, failure, done)
+}

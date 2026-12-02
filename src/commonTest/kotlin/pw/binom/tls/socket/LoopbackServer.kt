@@ -34,6 +34,15 @@ expect class LoopbackServer : AutoCloseable {
     /** Принять одно соединение. Блокирующий транспорт — вызывать из пула. */
     suspend fun accept(): LoopbackSocket
 
+    /**
+     * Принять одно соединение БЕЗ корутин.
+     *
+     * Нужен тестам, которые живут на настоящем OS-потоке ([startWorker]):
+     * там нет ни планировщика, ни приостановки, и `suspend`-версия просто не
+     * вызовется.
+     */
+    fun acceptBlocking(): LoopbackSocket
+
     override fun close()
 }
 
@@ -73,3 +82,54 @@ expect fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher
 expect suspend fun loopbackServer(): LoopbackServer
 
 expect suspend fun loopbackConnect(host: String = "127.0.0.1", port: Int): LoopbackSocket
+
+/**
+ * Второй независимый поток для клиентской стороны тестов.
+ *
+ * Нужен по той же причине, что и [serverDispatcher]: обе стороны блокирующие,
+ * и в общем пуле на 2-ядерном раннере они душат друг друга.
+ */
+expect fun clientDispatcher(): kotlinx.coroutines.CoroutineDispatcher
+
+/**
+ * Выполнить блокирующий сценарий с жёстким пределом времени.
+ *
+ * `withTimeout` здесь бесполезен: вызов блокирующий, поток занят, таймеру
+ * негде исполниться. Нужен настоящий внешний потолок — отдельный поток +
+ * ожидание с лимитом. Если сценарий не уложился, возвращается ошибка, а не
+ * зависание до таймаута Gradle.
+ */
+expect fun <T> runWithDeadline(timeoutMs: Long, body: suspend () -> T): T
+
+/**
+ * Дескриптор фоновой работы на настоящем OS-потоке.
+ *
+ * Зачем не корутины: обе стороны TLS блокирующие, и на 2-ядерном раннере
+ * корутинный пул (даже `Dispatchers.IO`) давал взаимные блокировки —
+ * клиент и сервер ждали друг друга, тест висел до таймаута Gradle.
+ * Настоящий поток такой класс гонок убирает: каждая сторона владеет своим
+ * потоком по-настоящему, а не «одним из двух воркеров пула».
+ */
+interface WorkerHandle {
+    /**
+     * Дождаться завершения работы.
+     *
+     * @return null, если работа завершилась успешно; иначе — её ошибку.
+     * @throws IllegalStateException, если работа не уложилась в [timeoutMs].
+     */
+    fun await(timeoutMs: Long): Throwable?
+}
+
+/** Запустить [body] на отдельном OS-потоке. */
+expect fun startWorker(name: String, body: () -> Unit): WorkerHandle
+
+/**
+ * Создать loopback-сервер БЕЗ корутин.
+ *
+ * Пара к [LoopbackServer.acceptBlocking]: тесты, живущие на настоящем
+ * OS-потоке, не имеют ни планировщика, ни приостановки.
+ */
+expect fun loopbackServerBlocking(): LoopbackServer
+
+/** Подключиться к loopback БЕЗ корутин. */
+expect fun loopbackConnectBlocking(host: String = "127.0.0.1", port: Int): LoopbackSocket

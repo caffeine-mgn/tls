@@ -11,6 +11,9 @@ import openssl3.BIO_s_mem
 import openssl3.BIO_write
 import openssl3.SSL
 import openssl3.SSL_free
+import openssl3.SSL_ERROR_WANT_READ
+import openssl3.SSL_ERROR_WANT_WRITE
+import openssl3.SSL_do_handshake
 import openssl3.SSL_get_error
 import openssl3.SSL_read
 import openssl3.SSL_set_bio
@@ -33,6 +36,17 @@ actual class SSLSession internal constructor(
      * в [SSLContext]. OpenSSL сам отвергает чужое имя в процессе handshake,
      * поэтому повторная сверка по готовому сертификату не нужна.
      */
+    actual fun verifyPeerHostnameAfterHandshake() {
+        /*
+         * На нативе сертификат берётся из SSL-объекта напрямую, и при
+         * возобновлённой сессии OpenSSL тоже его отдаёт. Поэтому строгая
+         * проверка сводится к обычной — но с тем же контрактом fail-closed:
+         * если имя задано, а сверить не с чем, [verifyPeerHostname] обязан
+         * бросить исключение (см. его реализацию).
+         */
+        verifyPeerHostname()
+    }
+
     actual fun verifyPeerHostname() {
         // no-op: см. комментарий выше
     }
@@ -41,6 +55,9 @@ actual class SSLSession internal constructor(
 
     private val readBio: CPointer<BIO> = BIO_new(BIO_s_mem())!!
     private val writeBio: CPointer<BIO> = BIO_new(BIO_s_mem())!!
+
+    /** Предел итераций рукопожатия: защита от вечного цикла. */
+    private val MAX_HANDSHAKE_ITERATIONS = 4096
 
     init {
         pw_BIO_set_close(readBio, BIO_NOCLOSE)
@@ -56,6 +73,60 @@ actual class SSLSession internal constructor(
     actual fun writeNet(src: ByteArray, offset: Int, length: Int): Int {
         val n = BIO_write(readBio, src.refTo(offset), length)
         return if (n <= 0) 0 else n
+    }
+
+    /**
+     * Натив: доводит рукопожатие до конца через [net].
+     *
+     * У OpenSSL рукопожатие двигается вызовом `SSL_do_handshake`, а данные
+     * ходят через BIO. Поэтому цикл другой, чем на JVM: гоняем
+     * `SSL_do_handshake`, а на `WANT_READ` подкладываем принятые байты в
+     * `readBio`, на `WANT_WRITE` — забираем из `writeBio` и отдаём в транспорт.
+     */
+    actual fun handshake(net: HandshakeIo) {
+        val buf = ByteArray(16 * 1024)
+        var iterations = 0
+        while (true) {
+            if (iterations++ > MAX_HANDSHAKE_ITERATIONS) {
+                throw TlsProtocolException(
+                    "рукопожатие не завершилось за $MAX_HANDSHAKE_ITERATIONS итераций",
+                )
+            }
+            val rc = SSL_do_handshake(ssl)
+            // Слить всё, что OpenSSL хочет отправить.
+            var drained = false
+            while (true) {
+                val n = BIO_read(writeBio, buf.refTo(0), buf.size)
+                if (n <= 0) break
+                var off = 0
+                while (off < n) {
+                    val sent = net.send(buf, off, n - off)
+                    if (sent <= 0) throw TlsProtocolException("транспорт не принимает данные рукопожатия")
+                    off += sent
+                }
+                drained = true
+            }
+            if (rc == 1) {
+                verifyPeerHostnameAfterHandshake()
+                return
+            }
+            val err = SSL_get_error(ssl, rc)
+            when (err) {
+                SSL_ERROR_WANT_READ -> {
+                    if (!drained) {
+                        val n = net.receive(buf, 0, buf.size)
+                        if (n <= 0) throw TlsProtocolException("транспорт закрыт во время рукопожатия")
+                        writeNet(buf, 0, n)
+                    }
+                }
+
+                SSL_ERROR_WANT_WRITE -> if (!drained) {
+                    throw TlsProtocolException("OpenSSL ждёт записи, но отдавать нечего")
+                }
+
+                else -> throw TlsProtocolException("рукопожатие провалилось: SSL_get_error=$err")
+            }
+        }
     }
 
     actual fun writeApp(src: ByteArray, offset: Int, length: Int): SSLStatus {

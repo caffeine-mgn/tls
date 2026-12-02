@@ -20,7 +20,12 @@ fun tlsConnect(
     port: Int = -1,
 ): TlsConnection {
     val session = sslContext.clientSession(serverName, port)
-    return TlsConnection(session, source, sink)
+    return TlsConnectionFactory.handshaken(
+        session = session,
+        source = source,
+        sink = sink,
+        handshake = { session.handshake(it) },
+    )
 }
 
 /** Server-side counterpart of [tlsConnect]. */
@@ -30,5 +35,10 @@ fun tlsServer(
     sslContext: SSLContext,
 ): TlsConnection {
     val session = sslContext.serverSession()
-    return TlsConnection(session, source, sink)
+    return TlsConnectionFactory.handshaken(
+        session = session,
+        source = source,
+        sink = sink,
+        handshake = { session.handshake(it) },
+    )
 }

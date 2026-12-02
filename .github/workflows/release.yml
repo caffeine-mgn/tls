@@ -28,7 +28,9 @@ env:
 
 jobs:
   publish:
-    runs-on: macos-latest
+    # Свой Mac-раннер: единственный хост, где собираются ВСЕ цели,
+    # включая Apple. Публикует тоже он — см. комментарий в ci.yml.
+    runs-on: macos-arm64
 
     steps:
       - name: Checkout
