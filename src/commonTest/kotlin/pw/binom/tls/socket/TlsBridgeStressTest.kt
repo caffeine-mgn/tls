@@ -89,7 +89,9 @@ class TlsBridgeStressTest {
                 if (clientError != null || serverError != null) {
                     throw AssertionError(
                         "итерация $iteration провалилась." +
-                            "\n  клиент: " + (clientError?.let { "${it::class.simpleName}: ${it.message}" } ?: "успех") +
+                            "\n  клиент: " + (clientError?.let {
+                                "${it::class.simpleName}: ${it.message}"
+                            } ?: "успех") +
                             "\n  сервер: " + (serverError?.let { "${it::class.simpleName}: ${it.message}" } ?: "успех"),
                     )
                 }
