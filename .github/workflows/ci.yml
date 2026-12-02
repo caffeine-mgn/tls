@@ -60,31 +60,41 @@ jobs:
       # Главное: нативный бинарь на Linux исполняет настоящий OpenSSL-путь.
       # Именно здесь ловятся поломки hostname-проверки и mTLS, которых на JVM
       # не видно — там другой движок (SSLEngine вместо BIO).
-      - name: Run Linux native tests
-        run: ./gradlew linuxX64Test --stacktrace
+      # ⚠️ Зачем НЕ `./gradlew linuxX64Test`
+      #
+      # Прогон через Gradle-задачу KotlinNativeTest на раннере вставал
+      # намертво: задача стартовала и 118 минут не выдавала НИ ОДНОЙ строки,
+      # пока её не убил timeout-minutes. При этом тот же самый
+      # скомпилированный бинарь локально проходит все 9 тестов за 2 секунды
+      # — в том числе с ограничением в 2 ядра и в контейнере ubuntu:24.04,
+      # то есть дело не в ядрах, не в glibc и не в тестах.
+      #
+      # Виновата обвязка exec внутри Gradle (KotlinNativeTest + TEAMCITY-
+      # логгер + перехват stdout). Поэтому линкуем задачей, а исполняем
+      # бинарь напрямую: видно каждый тест, есть жёсткий timeout, и нечего
+      # зависать.
+      - name: Link Linux native test binary
+        run: ./gradlew linkDebugTestLinuxX64 --stacktrace
 
-      # Проверяем, что тесты действительно дали результаты, а не «прошли» пустым
-      # списком. Такое уже случалось: linuxX64Test завершался успехом, не
-      # записав ни одного XML, и поломка выглядела зелёной.
-      - name: Verify native tests produced results
+      - name: Run Linux native tests
         run: |
           set -euo pipefail
-          COUNT=$(find build/test-results/linuxX64Test -name '*.xml' 2>/dev/null | wc -l)
-          echo "xml-файлов результатов: $COUNT"
-          if [ "$COUNT" -eq 0 ]; then
-            echo "ERROR: linuxX64Test не записал результатов — тесты не исполнялись"
-            exit 1
+          BIN=build/bin/linuxX64/debugTest/test.kexe
+          test -x "$BIN" || { echo "ERROR: нет $BIN"; exit 1; }
+          timeout -s KILL 600 "$BIN" --ktest_logger=SIMPLE 2>&1 | tee /tmp/native-tests.log
+
+      # Проверяем, что тесты действительно исполнились, а не «прошли» пустым
+      # списком. Такое уже случалось: задача завершалась успехом, не записав
+      # ни одного результата, и поломка выглядела зелёной.
+      - name: Verify native tests ran
+        run: |
+          set -euo pipefail
+          PASSED=$(grep -cE '^Passed: ' /tmp/native-tests.log || true)
+          echo "нативных тестов прошло: $PASSED"
+          test "$PASSED" -ge 9 || { echo "ERROR: ожидалось минимум 9, получено $PASSED"; exit 1; }
+          if grep -qE '^Failed: ' /tmp/native-tests.log; then
+            echo "ERROR: есть упавшие тесты"; grep -E '^Failed: ' /tmp/native-tests.log; exit 1
           fi
-          TOTAL=$(python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
-          total = 0
-          for p in glob.glob('build/test-results/linuxX64Test/*.xml'):
-              total += int(ET.parse(p).getroot().get('tests') or 0)
-          print(total)
-          PY
-          )
-          echo "нативных тестов исполнено: $TOTAL"
-          test "$TOTAL" -ge 9 || { echo "ERROR: ожидалось минимум 9 нативных тестов, получено $TOTAL"; exit 1; }
 
       - name: Kotlin style
         run: ./gradlew ktlintCheck --stacktrace
