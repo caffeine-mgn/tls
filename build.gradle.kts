@@ -468,6 +468,13 @@ tasks.withType<Test>().configureEach {
         showStandardStreams = true
         showExceptions = true
         showCauses = true
+        /*
+         * ⚠️ Без FULL в логе CI видно только «AssertionFailedError at
+         * JUnitSupport.kt:56» — ни сообщения, ни причины. Отлаживать
+         * приходится догадками, а догадка про зависание уже стоила
+         * нескольких заходов. FULL печатает текст assert'а и стек.
+         */
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
         showStackTraces = true
     }
 }
