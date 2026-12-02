@@ -12,6 +12,7 @@ import io.ktor.utils.io.asSource
 import kotlinx.io.Sink
 import kotlinx.io.Source
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.io.buffered
 
 /**
@@ -72,10 +73,33 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
     actual fun source(): Source = socket.openReadChannel().asSource().buffered()
     actual fun sink(): Sink = socket.openWriteChannel(autoFlush = true).asSink().buffered()
 
-    /** На нативе блокирующих зависаний не наблюдается — лимит не нужен. */
-    actual fun setTimeout(ms: Int) = Unit
+    /*
+     * На нативе у ktor-сокета нет аналога SO_TIMEOUT, а BIO OpenSSL
+     * блокируется по-настоящему: тест mTLS вставал навсегда (поймано на CI —
+     * прошли 6 тестов из 9, дальше kill по timeout).
+     *
+     * Корутинный withTimeout здесь бесполезен по той же причине, что и на JVM:
+     * внутри блокирующий вызов без suspend-точек. Зато на нативе доступен
+     * `kotlinx.coroutines.runBlocking` в отдельном потоке — поэтому сторож
+     * запускается через него и закрывает сокет по истечении срока. Закрытие
+     * разблокирует чтение/запись ошибкой, и тест падает вместо зависания.
+     */
+    private var watchdogJob: kotlinx.coroutines.Job? = null
+    private val watchdogScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default,
+    )
+
+    actual fun setTimeout(ms: Int) {
+        if (ms <= 0) return
+        watchdogJob?.cancel()
+        watchdogJob = watchdogScope.launch {
+            kotlinx.coroutines.delay(ms.toLong())
+            runCatching { socket.close() }
+        }
+    }
 
     actual override fun close() {
+        watchdogJob?.cancel()
         runCatching { socket.close() }
         selector?.let { runCatching { it.close() } }
     }
