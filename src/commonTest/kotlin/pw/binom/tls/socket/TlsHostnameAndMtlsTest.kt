@@ -229,6 +229,7 @@ class TlsHostnameAndMtlsTest {
     /** Сервер: одно соединение, читает запрос, отвечает "ok". */
     private suspend fun serveOnce(server: LoopbackServer, cert: TestCert): ByteArray {
         val sock = server.accept()
+        sock.setTimeout(SERVER_TIMEOUT_MS.toInt())
         sock.use {
             val ctx = SSLContext.server(listOf(cert.certDer), cert.keyDer)
             val conn = sock.source().tlsServer(sock.sink(), ctx)
@@ -239,13 +240,10 @@ class TlsHostnameAndMtlsTest {
              * может ждать данные, которых клиент не пришлёт (отвергнутое
              * рукопожатие) — тогда любой из них висит вечно.
              */
-            val n = withTimeout(SERVER_TIMEOUT_MS) {
-                val read = conn.read(buf)
-                if (read > 0) conn.write("ok".encodeToByteArray())
-                read
-            }
-            withTimeoutOrNull(SERVER_TIMEOUT_MS) { runCatching { conn.close() } }
-            return buf.copyOf(maxOf(n, 0))
+            val read = conn.read(buf)
+            if (read > 0) conn.write("ok".encodeToByteArray())
+            runCatching { conn.close() }
+            return buf.copyOf(maxOf(read, 0))
         }
     }
 
@@ -256,6 +254,7 @@ class TlsHostnameAndMtlsTest {
         clientCert: TestCert,
     ): ByteArray {
         val sock = server.accept()
+        sock.setTimeout(SERVER_TIMEOUT_MS.toInt())
         sock.use {
             val ctx = SSLContext.server(
                 ServerTlsConfig(
@@ -274,13 +273,10 @@ class TlsHostnameAndMtlsTest {
              * может ждать данные, которых клиент не пришлёт (отвергнутое
              * рукопожатие) — тогда любой из них висит вечно.
              */
-            val n = withTimeout(SERVER_TIMEOUT_MS) {
-                val read = conn.read(buf)
-                if (read > 0) conn.write("ok".encodeToByteArray())
-                read
-            }
-            withTimeoutOrNull(SERVER_TIMEOUT_MS) { runCatching { conn.close() } }
-            return buf.copyOf(maxOf(n, 0))
+            val read = conn.read(buf)
+            if (read > 0) conn.write("ok".encodeToByteArray())
+            runCatching { conn.close() }
+            return buf.copyOf(maxOf(read, 0))
         }
     }
 
@@ -314,6 +310,17 @@ class TlsHostnameAndMtlsTest {
         config: ClientTlsConfig,
     ): ByteArray {
         val sock = loopbackConnect(port = port)
+        /*
+         * ⚠️ SO_TIMEOUT на сокете, а НЕ withTimeout вокруг read/write.
+         *
+         * `TlsConnection.read/write` блокирующие: поток занят внутри них,
+         * suspend-точки нет, и корутинный таймер физически не может
+         * исполниться. `withTimeout` вокруг такого вызова не прерывает его —
+         * именно поэтому CI висел до kill, хотя код «с таймаутом» выглядел
+         * правильным. SO_TIMEOUT работает на уровне сокета: по истечении
+         * read/write бросают SocketTimeoutException.
+         */
+        sock.setTimeout(HANDSHAKE_TIMEOUT_MS.toInt())
         return try {
             val ctx = SSLContext.client(config)
             val conn = sock.source().tlsClient(sock.sink(), ctx, serverName = serverName, port = port)
@@ -327,10 +334,8 @@ class TlsHostnameAndMtlsTest {
              * даже не доходит.
              */
             val buf = ByteArray(16)
-            val n = withTimeout(HANDSHAKE_TIMEOUT_MS) {
-                conn.write("ping".encodeToByteArray())
-                conn.read(buf)
-            }
+            conn.write("ping".encodeToByteArray())
+            val n = conn.read(buf)
             conn.close()
             buf.copyOf(maxOf(n, 0))
         } finally {

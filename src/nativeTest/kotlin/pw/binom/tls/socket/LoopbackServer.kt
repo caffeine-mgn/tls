@@ -72,6 +72,9 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
     actual fun source(): Source = socket.openReadChannel().asSource().buffered()
     actual fun sink(): Sink = socket.openWriteChannel(autoFlush = true).asSink().buffered()
 
+    /** На нативе блокирующих зависаний не наблюдается — лимит не нужен. */
+    actual fun setTimeout(ms: Int) = Unit
+
     actual override fun close() {
         runCatching { socket.close() }
         selector?.let { runCatching { it.close() } }

@@ -56,6 +56,10 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
 
     actual fun sink(): Sink = socket.getOutputStream().bufferedOutput().asKotlinxSink()
 
+    actual fun setTimeout(ms: Int) {
+        runCatching { socket.soTimeout = ms }
+    }
+
     actual override fun close() {
         runCatching { socket.close() }
     }
