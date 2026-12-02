@@ -65,6 +65,17 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
     }
 }
 
+/**
+ * JVM: отдельный пул под серверную сторону теста.
+ *
+ * `Dispatchers.IO` — пул, рассчитанный на блокирующие операции (по умолчанию
+ * 64 потока), он не конкурирует с `Dispatchers.Default` за ядра. Именно это
+ * лечит гонку на 2-ядерном раннере: клиент стоит в блокирующем `write`, а
+ * сервер обязан в это же время двигаться.
+ */
+actual fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher =
+    kotlinx.coroutines.Dispatchers.IO
+
 actual suspend fun loopbackServer(): LoopbackServer {
     val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     serverSocket.reuseAddress = true

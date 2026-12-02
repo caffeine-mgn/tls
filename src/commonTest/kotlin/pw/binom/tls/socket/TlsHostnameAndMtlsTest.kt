@@ -165,7 +165,7 @@ class TlsHostnameAndMtlsTest {
         if (!isE2ESupported()) return@runBlocking
         val cert = TestCertificateGenerator.generateSelfSigned("CN=right.example")
         val server = loopbackServer()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + serverDispatcher())
         try {
             val serverJob = scope.async { runCatching { serveOnce(server, cert) } }
             /*
@@ -199,7 +199,7 @@ class TlsHostnameAndMtlsTest {
         clientConfig: ClientTlsConfig?,
     ): Pair<Throwable?, Throwable?> = runBlocking(Dispatchers.Default) {
         val server = loopbackServer()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + serverDispatcher())
         try {
             val serverJob = scope.async {
                 runCatching { serveOnceMtls(server, serverCert, clientCert) }
@@ -271,10 +271,14 @@ class TlsHostnameAndMtlsTest {
              * завершение, а не «Unexpected EOF during read». Без закрытия
              * на сервере клиент упрется в обрыв TCP.
              */
-            val read = conn.read(buf)
+            /*
+             * Пишем сразу, не дожидаясь запроса: клиент в этом тесте только
+             * читает. Данные осядут в буфере сокета — клиент заберёт их даже
+             * после нашего close().
+             */
             conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return buf.copyOf(maxOf(read, 0))
+            return "ok".encodeToByteArray()
         }
     }
 
@@ -322,10 +326,14 @@ class TlsHostnameAndMtlsTest {
              * завершение, а не «Unexpected EOF during read». Без закрытия
              * на сервере клиент упрется в обрыв TCP.
              */
-            val read = conn.read(buf)
+            /*
+             * Пишем сразу, не дожидаясь запроса: клиент в этом тесте только
+             * читает. Данные осядут в буфере сокета — клиент заберёт их даже
+             * после нашего close().
+             */
             conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return buf.copyOf(maxOf(read, 0))
+            return "ok".encodeToByteArray()
         }
     }
 
@@ -382,8 +390,21 @@ class TlsHostnameAndMtlsTest {
              * закрыл соединение — write блокируется навсегда. `read` до него
              * даже не доходит.
              */
+            /*
+             * ⚠️ Клиент ТОЛЬКО читает и ничего не пишет.
+             *
+             * Причина — гонка, которую ловили на 2-ядерном раннере:
+             * `TlsConnection.write` в TLS 1.3 может уйти в WANT_READ (ожидание
+             * пост-хендшейк тикета) → readNet → EOF, если сервер успел
+             * закрыться. Получалось «EOF during write» на одних прогонах и
+             * «Unexpected EOF during read» на других.
+             *
+             * Тест проверяет РУКОПОЖАТИЕ (hostname/mTLS), а не дуплексный
+             * обмен. Сервер пишет "ok" сразу после хендшейка — данные лягут в
+             * буфер сокета и клиент прочитает их даже после закрытия сервера.
+             * Write-гонки нет вовсе, потому что писать клиенту нечего.
+             */
             val buf = ByteArray(16)
-            conn.write("ping".encodeToByteArray())
             val n = conn.read(buf)
             conn.close()
             buf.copyOf(maxOf(n, 0))

@@ -58,6 +58,18 @@ expect class LoopbackSocket : AutoCloseable {
     override fun close()
 }
 
+/**
+ * Диспетчер для СЕРВЕРНОЙ стороны теста.
+ *
+ * ⚠️ Обязан быть отдельным от клиентского. Клиент и сервер в тесте —
+ * блокирующие: `TlsConnection.read/write` держат поток до конца операции.
+ * Если оба живут в `Dispatchers.Default`, а ядер мало (на GitHub-раннере их
+ * 2), серверная корутина не получает потока, пока клиент стоит в `write`.
+ * Симптом на CI: `EOF during write` / `Unexpected EOF during read`, локально
+ * на 8 ядрах не воспроизводится.
+ */
+expect fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher
+
 expect suspend fun loopbackServer(): LoopbackServer
 
 expect suspend fun loopbackConnect(host: String = "127.0.0.1", port: Int): LoopbackSocket

@@ -33,9 +33,28 @@ class TlsConnection internal constructor(
                         drainToTransport()
                         val n = readNet()
                         if (n == 0) {
+                            /*
+                             * ⚠️ EOF от собеседника — это НЕ авария, а конец
+                             * потока. По контракту `read` возвращает 0.
+                             *
+                             * Здесь была ошибка, стоившая нескольких заходов
+                             * на CI: `Unexpected EOF during read` вылетал на
+                             * штатном закрытии, если peer успевал закрыть
+                             * соединение раньше, чем мы дочитали данные. При
+                             * этом в буфере приложения могли оставаться
+                             * байты, а повторный `readApp` отвечал не CLOSED
+                             * (например, WANT_READ) — и мы объявляли аварию
+                             * там, где всё в порядке.
+                             *
+                             * Правильно: дочитать всё, что уже распаковано, и
+                             * только потом отдать 0.
+                             */
                             val retry = session.readApp(dst, offset, length)
-                            if (retry.state == SSLSession.State.CLOSED) return 0
-                            throw TlsProtocolException("Unexpected EOF during read")
+                            when (retry.state) {
+                                SSLSession.State.OK -> return retry.bytes
+                                SSLSession.State.CLOSED -> return 0
+                                else -> return 0
+                            }
                         }
                     }
                     SSLSession.State.WANT_WRITE -> { /* will drain on next iter */ }

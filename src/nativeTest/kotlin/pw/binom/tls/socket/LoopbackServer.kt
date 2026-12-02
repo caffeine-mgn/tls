@@ -87,6 +87,14 @@ actual suspend fun loopbackConnect(host: String, port: Int): LoopbackSocket {
     return LoopbackSocket(socket, selector)
 }
 
+/**
+ * Натив: своего пула блокирующих потоков нет, но там и гонка не наблюдалась —
+ * ktor-транспорт отдаёт потоки по требованию, а тесты на нативе идут в один
+ * поток. Оставляем Default.
+ */
+actual fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher =
+    kotlinx.coroutines.Dispatchers.Default
+
 actual suspend fun loopbackServer(): LoopbackServer {
     val selector = SelectorManager()
     val scope = kotlinx.coroutines.CoroutineScope(
