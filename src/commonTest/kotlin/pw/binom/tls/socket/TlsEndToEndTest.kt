@@ -3,6 +3,7 @@ package pw.binom.tls.socket
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -21,9 +22,15 @@ class TlsEndToEndTest {
         val request = "GET /ping HTTP/1.0\r\nHost: test\r\n\r\n".encodeToByteArray()
 
         val server = loopbackServer()
+        // ⚠️ Скоупы создаём здесь и здесь же отменяем: незакрытый
+        // CoroutineScope(SupervisorJob() + Dispatchers.Default) держит поток из
+        // общего пула, а SelectorManager внутри ktor-network занимает его
+        // навсегда. Пул = числу ядер, поэтому несколько утечек подряд дают
+        // «тесты прошли, но JVM не завершается» (локально это exit=124, в CI —
+        // джоба висит до таймаута).
+        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val serverDeferred = serverScope.async { runServer(server, cert) }
             val clientResult = clientScope.async { runClient(server.port, request) }.await()
             val serverResult = try {
@@ -34,6 +41,8 @@ class TlsEndToEndTest {
             assertContentEquals(request, serverResult)
             assertContentEquals(request, clientResult)
         } finally {
+            serverScope.cancel()
+            clientScope.cancel()
             server.close()
         }
     }

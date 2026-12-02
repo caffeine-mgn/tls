@@ -30,6 +30,7 @@ import kotlin.test.assertTrue
  */
 class TlsHostnameAndMtlsTest {
 
+
     /**
      * Сертификат выписан на `CN=right.example`, а подключаемся к `wrong.example`.
      * Проверка hostname обязана отвергнуть такое рукопожатие.
@@ -165,12 +166,23 @@ class TlsHostnameAndMtlsTest {
             val serverJob = scope.async {
                 runCatching { serveOnceMtls(server, serverCert, clientCert) }
             }
+            /*
+             * ⚠️ Таймаут на КЛИЕНТА обязателен.
+             *
+             * В сценарии «сервер требует клиентский сертификат, клиент его не
+             * дал» клиент в TLS 1.3 может не получить alert мгновенно и
+             * повиснуть в conn.read() навсегда: у conn таймаутов нет по
+             * контракту (блокирующий API). Без withTimeout весь jvmTest
+             * висит до таймаута Gradle (3 минуты) — именно так CI и падал.
+             */
             val clientError = runCatching {
-                clientHandshake(
-                    port = server.port,
-                    serverName = "server.example",
-                    config = clientConfig ?: ClientTlsConfig(trustAll = true),
-                )
+                withTimeout(15_000) {
+                    clientHandshake(
+                        port = server.port,
+                        serverName = "server.example",
+                        config = clientConfig ?: ClientTlsConfig(trustAll = true),
+                    )
+                }
             }.exceptionOrNull()
             val serverError = withTimeout(10_000) { serverJob.await() }.exceptionOrNull()
             clientError to serverError
@@ -189,7 +201,7 @@ class TlsHostnameAndMtlsTest {
             val ctx = SSLContext.server(listOf(cert.certDer), cert.keyDer)
             val conn = sock.source().tlsServer(sock.sink(), ctx)
             val buf = ByteArray(64)
-            val n = conn.read(buf)
+            val n = withTimeout(10_000) { conn.read(buf) }
             if (n > 0) conn.write("ok".encodeToByteArray())
             conn.close()
             return buf.copyOf(maxOf(n, 0))
@@ -215,28 +227,42 @@ class TlsHostnameAndMtlsTest {
             )
             val conn = sock.source().tlsServer(sock.sink(), ctx)
             val buf = ByteArray(64)
-            val n = conn.read(buf)
+            val n = withTimeout(10_000) { conn.read(buf) }
             if (n > 0) conn.write("ok".encodeToByteArray())
             conn.close()
             return buf.copyOf(maxOf(n, 0))
         }
     }
 
-    /** Клиент: подключается, шлёт "ping", читает ответ. */
+    /**
+     * Клиент: подключается, шлёт "ping", читает ответ.
+     *
+     * ⚠️ Здесь СОЗНАТЕЛЬНО нет собственного таймаута-стража. Первая версия
+     * отменяла `async`-работу через `delay` и закрывала сокет — и в общем пуле
+     * `Dispatchers.Default` это срабатывало на ЧУЖИХ тестах: guard одного теста
+     * отменял работу другого, что давало «DeferredCoroutine was cancelled» и
+     * падения там, где всё было в порядке.
+     *
+     * Ограничение по времени теперь одно на весь прогон — `timeout` у
+     * задач Test в build.gradle.kts (3 минуты). Зависший тест падает с внятным
+     * сообщением вместо бесконечного ожидания.
+     */
     private suspend fun clientHandshake(
         port: Int,
         serverName: String,
         config: ClientTlsConfig,
     ): ByteArray {
         val sock = loopbackConnect(port = port)
-        sock.use {
+        return try {
             val ctx = SSLContext.client(config)
             val conn = sock.source().tlsClient(sock.sink(), ctx, serverName = serverName, port = port)
             conn.write("ping".encodeToByteArray())
             val buf = ByteArray(16)
             val n = conn.read(buf)
             conn.close()
-            return buf.copyOf(maxOf(n, 0))
+            buf.copyOf(maxOf(n, 0))
+        } finally {
+            sock.close()
         }
     }
 }

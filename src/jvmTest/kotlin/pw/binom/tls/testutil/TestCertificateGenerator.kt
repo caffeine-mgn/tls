@@ -31,6 +31,24 @@ actual object TestCertificateGenerator {
         )
         builder.addExtension(Extension.basicConstraints, true, BasicConstraints(false))
         builder.addExtension(Extension.keyUsage, true, KeyUsage(KeyUsage.digitalSignature or KeyUsage.keyEncipherment))
+        // ⚠️ SAN обязателен для проверки hostname. Современный JDK (и OpenSSL с
+        // X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS) сверяет имя ТОЛЬКО с
+        // subjectAltName и игнорирует CN, если SAN есть или если политика строгая.
+        // Сертификат без SAN даёт «No subject alternative names present» — то есть
+        // проверка не проходит даже на правильном имени. При этом рукопожатие
+        // МОЛЧИТ: обе стороны остаются в readNet, потому что alert не доходит.
+        // Именно так выглядел висящий тест «hostname match is accepted».
+        val sanName = subject.removePrefix("CN=").trim()
+        builder.addExtension(
+            Extension.subjectAlternativeName,
+            false,
+            org.bouncycastle.asn1.x509.GeneralNames(
+                org.bouncycastle.asn1.x509.GeneralName(
+                    org.bouncycastle.asn1.x509.GeneralName.dNSName,
+                    sanName,
+                ),
+            ),
+        )
         val signer = JcaContentSignerBuilder("SHA256WithRSA").build(keyPair.private)
         val certHolder = builder.build(signer)
         val cert = JcaX509CertificateConverter().getCertificate(certHolder)

@@ -3,8 +3,10 @@ package pw.binom.tls.socket
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.Buffer
 import kotlinx.io.Sink
 import kotlinx.io.Source
@@ -29,9 +31,11 @@ class TlsSourceSinkBridgeTest {
         val expectedSize = request.size
 
         val server = loopbackServer()
+        // См. комментарий в TlsEndToEndTest: незакрытые скоупы держат потоки
+        // из общего пула и не дают JVM завершиться.
+        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
             val serverDeferred = serverScope.async {
                 val sock = server.accept()
@@ -87,6 +91,8 @@ class TlsSourceSinkBridgeTest {
             assertEquals(expectedSize, serverTotal)
             assertContentEquals(request, clientRecv)
         } finally {
+            serverScope.cancel()
+            clientScope.cancel()
             server.close()
         }
     }
