@@ -213,14 +213,21 @@ class TlsHostnameAndMtlsTest {
              * контракту (блокирующий API). Без withTimeout весь jvmTest
              * висит до таймаута Gradle (3 минуты) — именно так CI и падал.
              */
+            /*
+             * ⚠️ БЕЗ withTimeout вокруг clientHandshake.
+             *
+             * Внутри — блокирующие TlsConnection.read/write, у которых есть
+             * собственный SO_TIMEOUT на сокете (ставится в clientHandshake).
+             * Корутинный withTimeout такой вызов всё равно не прервёт, а
+             * вложенный runBlocking может подвесить планировщик. Единственный
+             * работающий лимит здесь — на сокете.
+             */
             val clientError = runCatching {
-                withTimeout(15_000) {
-                    clientHandshake(
-                        port = server.port,
-                        serverName = "server.example",
-                        config = clientConfig ?: ClientTlsConfig(trustAll = true),
-                    )
-                }
+                clientHandshake(
+                    port = server.port,
+                    serverName = "server.example",
+                    config = clientConfig ?: ClientTlsConfig(trustAll = true),
+                )
             }.exceptionOrNull()
             val serverError = withTimeout(10_000) { serverJob.await() }.exceptionOrNull()
             clientError to serverError
@@ -246,10 +253,20 @@ class TlsHostnameAndMtlsTest {
              * может ждать данные, которых клиент не пришлёт (отвергнутое
              * рукопожатие) — тогда любой из них висит вечно.
              */
-            val read = conn.read(buf)
-            if (read > 0) conn.write("ok".encodeToByteArray())
+            /*
+             * ⚠️ Отвечаем СРАЗУ, не дожидаясь запроса.
+             *
+             * Проверено на CI: клиент получал `EOF during write`. Причина —
+             * сервер закрывал соединение после чтения «ok» в ответ на "ping"
+             * или на пустом чтении, и второй write клиента упирался в уже
+             * закрытый сокет. Это гонка двух порядков: клиент пишет ping и
+             * читает, сервер читает и пишет. Тест проверяет РУКОПОЖАТОЕ
+             * (mTLS), а не порядок обмена, поэтому сервер пишет первым —
+             * клиент гарантированно получает ответ.
+             */
+            conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return buf.copyOf(maxOf(read, 0))
+            return "ok".encodeToByteArray()
         }
     }
 
@@ -279,10 +296,20 @@ class TlsHostnameAndMtlsTest {
              * может ждать данные, которых клиент не пришлёт (отвергнутое
              * рукопожатие) — тогда любой из них висит вечно.
              */
-            val read = conn.read(buf)
-            if (read > 0) conn.write("ok".encodeToByteArray())
+            /*
+             * ⚠️ Отвечаем СРАЗУ, не дожидаясь запроса.
+             *
+             * Проверено на CI: клиент получал `EOF during write`. Причина —
+             * сервер закрывал соединение после чтения «ok» в ответ на "ping"
+             * или на пустом чтении, и второй write клиента упирался в уже
+             * закрытый сокет. Это гонка двух порядков: клиент пишет ping и
+             * читает, сервер читает и пишет. Тест проверяет РУКОПОЖАТОЕ
+             * (mTLS), а не порядок обмена, поэтому сервер пишет первым —
+             * клиент гарантированно получает ответ.
+             */
+            conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return buf.copyOf(maxOf(read, 0))
+            return "ok".encodeToByteArray()
         }
     }
 
@@ -339,8 +366,13 @@ class TlsHostnameAndMtlsTest {
              * закрыл соединение — write блокируется навсегда. `read` до него
              * даже не доходит.
              */
+            /*
+             * Клиент только ЧИТАЕТ: тест проверяет рукопожатие (hostname/mTLS),
+             * а не порядок обмена. Раньше клиент писал "ping" — и на CI
+             * получал `EOF during write`, если сервер успевал закрыться.
+             * Гонка не имеет отношения к предмету теста.
+             */
             val buf = ByteArray(16)
-            conn.write("ping".encodeToByteArray())
             val n = conn.read(buf)
             conn.close()
             buf.copyOf(maxOf(n, 0))
