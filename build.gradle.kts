@@ -409,6 +409,27 @@ kotlin.targets.withType<org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarge
                     emptyList()
             }
             linkerOpts(systemLibs)
+            /*
+             * ⚠️ Кросс-линковка linux-бинаря НА МАКЕ: klib-вложение .a через
+             * `-include-binary` до линкера не доходит.
+             *
+             * Проверено на Mac mini M2: compileKotlinLinuxX64 проходит,
+             * linkDebugTestLinuxX64 падает с `undefined symbol: BIO_new` и
+             * десятком соседних — OpenSSL собран (libssl.a/libcrypto.a лежат
+             * в build/openssl/linux_x64), но ld.lld их не получает.
+             *
+             * Поэтому при кросс-сборке с macOS на linux-таргет передаём пути
+             * к .a линкеру напрямую. На linux-хосте это не нужно и не
+             * включается: там klib-вложение работает как обычно.
+             */
+            if (targetName.startsWith("linux") &&
+                System.getProperty("os.name").lowercase().contains("mac")
+            ) {
+                linkerOpts(
+                    opensslBuild.get().libssl.get().asFile.absolutePath,
+                    opensslBuild.get().libcrypto.get().asFile.absolutePath,
+                )
+            }
         } else {
             // No self-built OpenSSL for this target: link against the host's
             // system / SDK libssl + libcrypto (only used on developer machines
