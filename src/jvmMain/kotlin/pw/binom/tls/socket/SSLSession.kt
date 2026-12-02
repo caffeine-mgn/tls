@@ -199,6 +199,24 @@ actual class SSLSession internal constructor(
      * потому что `HttpsURLConnection.getDefaultHostnameVerifier()` для
      * произвольного сокета не предназначен и ведёт себя по-разному в разных JDK.
      */
+    actual fun verifyPeerHostname() {
+        if (hostnameChecked || expectedHostname.isNullOrEmpty()) return
+        val peer = try {
+            engine.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
+        } catch (_: Throwable) {
+            null
+        } ?: throw TLSHandshakeException(
+            "рукопожатие состоялось, но сертификат собеседника недоступен — " +
+                "проверить имя '$expectedHostname' невозможно",
+        )
+        hostnameChecked = true
+        if (!hostnameMatches(expectedHostname, peer)) {
+            throw TLSHandshakeException(
+                "сертификат выписан не на '$expectedHostname' — проверка имени не пройдена",
+            )
+        }
+    }
+
     private fun verifyHostnameOnce() {
         if (hostnameChecked || expectedHostname.isNullOrEmpty()) return
         /*

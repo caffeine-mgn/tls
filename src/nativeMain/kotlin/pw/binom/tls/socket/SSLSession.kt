@@ -28,6 +28,15 @@ actual class SSLSession internal constructor(
     private val ssl: CPointer<SSL>,
 ) : AutoCloseable {
 
+    /**
+     * На нативе проверка имени выполняется ДО рукопожатия — `pw_SSL_set1_host`
+     * в [SSLContext]. OpenSSL сам отвергает чужое имя в процессе handshake,
+     * поэтому повторная сверка по готовому сертификату не нужна.
+     */
+    actual fun verifyPeerHostname() {
+        // no-op: см. комментарий выше
+    }
+
     actual enum class State { OK, WANT_READ, WANT_WRITE, CLOSED, ERROR }
 
     private val readBio: CPointer<BIO> = BIO_new(BIO_s_mem())!!

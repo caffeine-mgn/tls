@@ -26,7 +26,16 @@ class TlsConnection internal constructor(
                 drainToTransport()
                 val status = session.readApp(dst, offset, length)
                 when (status.state) {
-                    SSLSession.State.OK -> return status.bytes
+                    SSLSession.State.OK -> {
+                        /*
+                         * Рукопожатие заведомо состоялось: пришли прикладные
+                         * данные. Самое надёжное место для проверки имени —
+                         * здесь, а не «когда-нибудь внутри wrap/unwrap».
+                         */
+                        runCatching { session.verifyPeerHostname() }
+                            .onFailure { throw it }
+                        return status.bytes
+                    }
                     SSLSession.State.CLOSED -> return 0
                     SSLSession.State.ERROR -> throw TlsProtocolException("read error")
                     SSLSession.State.WANT_READ -> {
@@ -98,6 +107,9 @@ class TlsConnection internal constructor(
                 val status = session.writeApp(src, pos, remaining)
                 when (status.state) {
                     SSLSession.State.OK -> {
+                        // См. read(): проверяем имя при первом успешном обмене.
+                        runCatching { session.verifyPeerHostname() }
+                            .onFailure { throw it }
                         pos += status.bytes
                         remaining -= status.bytes
                     }

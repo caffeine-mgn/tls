@@ -62,6 +62,21 @@ expect class SSLSession : AutoCloseable {
      */
     fun readApp(dst: ByteArray, offset: Int = 0, length: Int = dst.size - offset): SSLStatus
 
+    /**
+     * Сверить имя из сертификата собеседника с ожидаемым.
+     *
+     * ⚠️ Публичный и вызывается ЯВНО, а не «когда-нибудь внутри wrap/unwrap».
+     *
+     * Внутренняя автопроверка опиралась на `peerCertificates`, а он на части
+     * JVM доступен не в тот момент: локально срабатывал, на раннере — нет.
+     * Публичный вызов из [TlsConnection] сразу после того, как рукопожатие
+     * заведомо состоялось (пришли первые прикладные байты или ушли первые
+     * байты), делает проверку детерминированной.
+     *
+     * Ничего не делает, если ожидаемое имя не задано (trustAll).
+     */
+    fun verifyPeerHostname()
+
     /** Initiates a clean shutdown. After this, only readNet/writeNet may still
      *  produce/consume close_notify records. */
     fun shutdown()
