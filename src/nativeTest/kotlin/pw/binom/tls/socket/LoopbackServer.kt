@@ -85,8 +85,20 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
      * разблокирует чтение/запись ошибкой, и тест падает вместо зависания.
      */
     private var watchdogJob: kotlinx.coroutines.Job? = null
+    /*
+     * ⚠️ НЕ Dispatchers.Default.
+     *
+     * Гонка, из-за которой mTLS висел на раннере 120 секунд: клиент и сервер
+     * блокирующие, оба занимают по потоку из Default. На 2-ядерном раннере
+     * это ВЕСЬ пул — сторож из того же пула не получает потока и не успевает
+     * ничего закрыть. Таймаут, который не может сработать, — это не таймаут.
+     *
+     * Отдельный пул на 1 поток решает: сторож независим от занятости теста.
+     */
     private val watchdogScope = kotlinx.coroutines.CoroutineScope(
-        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default,
+        kotlinx.coroutines.SupervisorJob() +
+            @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+            kotlinx.coroutines.newSingleThreadContext("tls-test-watchdog"),
     )
 
     actual fun setTimeout(ms: Int) {
@@ -112,12 +124,25 @@ actual suspend fun loopbackConnect(host: String, port: Int): LoopbackSocket {
 }
 
 /**
- * Натив: своего пула блокирующих потоков нет, но там и гонка не наблюдалась —
- * ktor-транспорт отдаёт потоки по требованию, а тесты на нативе идут в один
- * поток. Оставляем Default.
+ * Натив: ОТДЕЛЬНЫЙ OS-поток под серверную сторону.
+ *
+ * ⚠️ Здесь была главная причина, по которой mTLS висел на раннере 120 секунд.
+ *
+ * Клиент и сервер в тесте блокирующие: каждый держит поток, пока сокет не
+ * ответит. Пока обе стороны жили в `Dispatchers.Default`, на 2-ядерном
+ * раннере этот пул (2 потока) оказывался занят целиком, и серверная корутина
+ * не получала процессорного времени, пока клиент стоял в блокирующем
+ * вызове. Взаимная блокировка: клиент ждёт сервер, сервер ждёт потока.
+ *
+ * На 8 ядрах локально этого не видно — потоки есть. Воспроизводилось только
+ * на раннере, поэтому столько времени и ушло на диагностику.
+ *
+ * `newSingleThreadContext` даёт настоящий отдельный поток вне общего пула:
+ * сервер гарантированно движется независимо от клиента.
  */
+@OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
 actual fun serverDispatcher(): kotlinx.coroutines.CoroutineDispatcher =
-    kotlinx.coroutines.Dispatchers.Default
+    kotlinx.coroutines.newSingleThreadContext("tls-test-server")
 
 actual suspend fun loopbackServer(): LoopbackServer {
     val selector = SelectorManager()
