@@ -162,7 +162,20 @@ class TlsHostnameAndMtlsTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val serverJob = scope.async { runCatching { serveOnce(server, cert) } }
-            body(server, cert)
+            /*
+             * ⚠️ Таймаут на ВЕСЬ клиентский сценарий, а не только на отдельные
+             * read/write.
+             *
+             * Проверено на CI 2.12.2026: `trustAll skips hostname check`
+             * стабильно умирал по таймауту Gradle, хотя локально проходил.
+             * Причина: внутри `clientHandshake` блокирующий `TlsConnection`
+             * может встать в КАКОМ УГОДНО вызове (рукопожатие, drain, flush), и
+             * гарантировать таймаут внутри каждого — значит перечислить все
+             * пути. Внешний `withTimeout` вокруг всего сценария покрывает их
+             * разом: если клиент не уложился — тест падает с внятной ошибкой,
+             * а не висит до kill.
+             */
+            withTimeout(CLIENT_SCENARIO_TIMEOUT_MS) { body(server, cert) }
             // сервер должен был обслужить ровно одно соединение
             withTimeout(10_000) { runCatching { serverJob.await() } }
         } finally {
@@ -331,5 +344,8 @@ class TlsHostnameAndMtlsTest {
 
         /** Потолок на серверную сторону одного сценария. */
         const val SERVER_TIMEOUT_MS = 10_000L
+
+        /** Потолок на весь клиентский сценарий одного теста. */
+        const val CLIENT_SCENARIO_TIMEOUT_MS = 20_000L
     }
 }
