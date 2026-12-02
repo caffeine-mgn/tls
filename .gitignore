@@ -14,5 +14,8 @@ build/
 # Local config
 local.properties
 
-# One-off cert generation utility (not part of the library)
-scripts/
+# Разовые утилиты генерации сертификатов лежат вне репозитория, но
+# CI-скрипты (scripts/run-native-tests.sh) обязаны быть в git: без них
+# шаг падает с 'No such file or directory' и это легко не заметить.
+!scripts/
+!scripts/**
