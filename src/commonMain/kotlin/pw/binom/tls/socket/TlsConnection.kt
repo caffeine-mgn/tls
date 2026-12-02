@@ -32,6 +32,19 @@ class TlsConnection internal constructor(
                     SSLSession.State.WANT_READ -> {
                         drainToTransport()
                         val n = readNet()
+                        if (n == 0 && lastNetWasFull) {
+                            /*
+                             * Буфер приёма был полон — это не EOF. Забираем
+                             * распакованное приложение (оно освободит место)
+                             * и продолжаем цикл.
+                             */
+                            lastNetWasFull = false
+                            val drained = session.readApp(dst, offset, length)
+                            if (drained.state == SSLSession.State.OK && drained.bytes > 0) {
+                                return drained.bytes
+                            }
+                            continue
+                        }
                         if (n == 0) {
                             /*
                              * ⚠️ EOF от собеседника — это НЕ авария, а конец
@@ -93,6 +106,11 @@ class TlsConnection internal constructor(
                     SSLSession.State.WANT_READ -> {
                         drainToTransport()
                         val n = readNet()
+                        if (n == 0 && lastNetWasFull) {
+                            // Буфер полон — не EOF: разгружаем приложение и крутимся дальше.
+                            lastNetWasFull = false
+                            continue
+                        }
                         if (n == 0) throw TlsProtocolException("EOF during write")
                     }
                     SSLSession.State.WANT_WRITE -> { /* will drain on next iter */ }
@@ -141,15 +159,53 @@ class TlsConnection internal constructor(
     val isClosed: Boolean get() = closed.value
     val sslSession: SSLSession get() = session
 
+    /**
+     * Забрать байты из транспорта и отдать их TLS-сессии.
+     *
+     * ⚠️ Дефект №2, вторая половина. `session.writeNet` принимает столько,
+     * сколько влезает в его буфер приёма, и возвращает принятое. Прежний код
+     * игнорировал возврат: остаток молча терялся, и рукопожатие рвалось на
+     * середине flight'а (на приёме — bad_record_mac, «Tag mismatch»).
+     *
+     * Теперь докидываем остаток циклом. `writeNet` внутри вызывает unwrap,
+     * поэтому каждая итерация освобождает место — прогресс гарантирован.
+     */
     private fun readNet(): Int {
         readBuf.clear()
         val n = source.readAtMostTo(readBuf, netBuf.size.toLong())
         if (n <= 0L) return 0
         val read = n.toInt()
         readBuf.readAtMostTo(netBuf, 0, read)
-        session.writeNet(netBuf, 0, read)
-        return read
+
+        var offset = 0
+        while (offset < read) {
+            val accepted = session.writeNet(netBuf, offset, read - offset)
+            if (accepted <= 0) {
+                /*
+                 * ⚠️ `writeNet` вернул 0 — это НЕ конец потока.
+                 *
+                 * Буфер приёма полон: в нём лежит нераспакованный record,
+                 * который начнёт разбираться, как только приложение заберёт
+                 * готовые данные через `readApp`. Сообщаем вызывающему, что
+                 * приняли часть, — и НИ В КОЕМ СЛУЧАЕ не 0 при offset > 0,
+                 * иначе он решит, что собеседник закрыл соединение.
+                 */
+                lastNetWasFull = true
+                break
+            }
+            offset += accepted
+        }
+        return offset
     }
+
+    /**
+     * Была ли последняя неудача приёма вызвана заполненным буфером, а не EOF.
+     *
+     * Нужно, потому что оба случая дают «0 байт принято», а трактовка
+     * противоположная: буфер полон — надо дочитать приложение и повторить,
+     * EOF — конец потока.
+     */
+    private var lastNetWasFull = false
 
     private fun drainToTransport() {
         while (true) {

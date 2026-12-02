@@ -21,6 +21,13 @@ actual class SSLContext internal constructor(
      * начала handshake.
      */
     private val verifyHostname: Boolean,
+    /**
+     * Имя, к которому подключаемся. Хранится здесь, потому что для явной
+     * проверки после рукопожатия `SSLEngine.peerHost` использовать нельзя:
+     * JSSE возвращает там пустую строку, если движок создан без хоста, а
+     * `createSSLEngine(host, port)` в части JDK подставляет его нестабильно.
+     */
+    private val serverName: String? = null,
     private val minProtocolVersion: TlsVersion,
     private val applicationProtocols: List<String>,
     /**
@@ -42,7 +49,19 @@ actual class SSLContext internal constructor(
         }
         engine.useClientMode = true
         configureEngine(engine, serverName)
-        return SSLSession(engine)
+        /*
+         * ⚠️ Явная проверка имени — не дублирование, а необходимость.
+         *
+         * `params.endpointIdentificationAlgorithm = "HTTPS"` работает только
+         * тогда, когда сертификат НЕ является доверенным якорем в truststore:
+         * JSSE считает цепочку проверенной и сверку имени пропускает. В тестах
+         * (и в приватных CA) серт как раз лежит в truststore — значит проверка
+         * имени там не выполнялась бы вообще, а тест «чужое имя отвергается»
+         * проходил бы или падал по настроению.
+         *
+         * Поэтому сверяем сами, после того как рукопожатие состоялось.
+         */
+        return SSLSession(engine, expectedHostname = if (verifyHostname) serverName else null)
     }
 
     actual fun serverSession(): SSLSession {

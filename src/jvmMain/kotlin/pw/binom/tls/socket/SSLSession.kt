@@ -11,7 +11,18 @@ import javax.net.ssl.SSLEngineResult
  */
 actual class SSLSession internal constructor(
     private val engine: SSLEngine,
+    /**
+     * Имя, которому обязан соответствовать сертификат собеседника.
+     *
+     * Проверяется ЯВНО после завершения рукопожатия. Причина: JSSE с
+     * `endpointIdentificationAlgorithm = "HTTPS"` пропускает сверку, когда
+     * серт уже доверен как якорь в truststore (типичный случай приватного CA
+     * и тестов). Без явной проверки «чужое имя» проходит молча.
+     */
+    private val expectedHostname: String? = null,
 ) : AutoCloseable {
+
+    private var hostnameChecked = false
 
     actual enum class State { OK, WANT_READ, WANT_WRITE, CLOSED, ERROR }
 
@@ -30,31 +41,62 @@ actual class SSLSession internal constructor(
     }
 
     actual fun readNet(dst: ByteArray, offset: Int, length: Int): Int {
+        /*
+         * ⚠️ ПОРЯДОК КРИТИЧЕН, здесь был дефект №1.
+         *
+         * `netOut` по умолчанию в режиме ЧТЕНИЯ (flip в init) — он держит
+         * готовые записи для отдачи наружу. `engine.wrap` требует режима
+         * ЗАПИСИ. Прежний код вызывал wrap на буфере в режиме чтения: JSSE
+         * молча возвращал BUFFER_OVERFLOW (0 байт, 0 consumed, БЕЗ
+         * исключения), `mapStatus` превращал это в WANT_WRITE.
+         *
+         * Следствие: первый ClientHello не уходил в сеть никогда. Обе
+         * стороны вставали в WANT_READ, рукопожатие не начиналось — ровно
+         * тот симптом, что ловили на mTLS/LDAPS.
+         */
+        /*
+         * Инвариант `netOut`: после `readNet` он ВСЕГДА в режиме записи
+         * (`compact()` в конце уже выставил limit=capacity). Поэтому здесь
+         * только `limit`, без второго `compact`.
+         *
+         * ⚠️ Двойной `compact` поверх режима записи — ошибка, которую легко
+         * не заметить: на буфере (position=0, limit=capacity) он копирует
+         * capacity байт «сами в себя» и ставит position=capacity. Буфер
+         * становится полон мусором, `wrap` получает remaining=0, отдаёт
+         * BUFFER_OVERFLOW, а `flip` затем объявляет эти мусорные байты
+         * готовыми к отправке — наружу уходят 33418 байт (ровно ёмкость).
+         */
+        netOut.limit(netOut.capacity())
         drainNetOut()
         netOut.flip()
         val available = netOut.remaining()
         if (available == 0) {
             netOut.compact()
-            netOut.limit(netOut.capacity())
             return 0
         }
         val n = minOf(available, length)
         netOut.get(dst, offset, n)
         netOut.compact()
-        netOut.limit(netOut.capacity())
         return n
     }
 
     actual fun writeNet(src: ByteArray, offset: Int, length: Int): Int {
         netIn.compact()
         netIn.limit(netIn.capacity())
-        netIn.put(src, offset, length)
+        val space = netIn.remaining()
+        if (space == 0) {
+            netIn.flip()
+            return 0
+        }
+        val accepted = minOf(space, length)
+        netIn.put(src, offset, accepted)
         netIn.flip()
         tryUnwrap()
-        return length
+        return accepted
     }
 
     actual fun writeApp(src: ByteArray, offset: Int, length: Int): SSLStatus {
+        verifyHostnameOnce()
         // If we already have unflipped data in appOut from a previous call
         // that the engine didn't consume, do NOT re-put src. The caller
         // must advance their position based on the previous bytesConsumed.
@@ -77,6 +119,7 @@ actual class SSLSession internal constructor(
     }
 
     actual fun readApp(dst: ByteArray, offset: Int, length: Int): SSLStatus {
+        verifyHostnameOnce()
         if (appIn.remaining() == 0) {
             appIn.compact()
             appIn.limit(appIn.capacity())
@@ -117,10 +160,17 @@ actual class SSLSession internal constructor(
             appOut.flip()
         }
         runDelegatedTasks()
+        /*
+         * Рукопожатие завершается и на wrap (последний flight клиента), и на
+         * unwrap. Проверять имя только в одном месте недостаточно: успешный
+         * handshake без единого unwrap после FINISHED проходит мимо проверки.
+         */
+        verifyHostnameOnce()
     }
 
     private fun tryUnwrap() {
         runDelegatedTasks()
+        verifyHostnameOnce()
         if (engine.handshakeStatus == SSLEngineResult.HandshakeStatus.NEED_UNWRAP ||
             engine.handshakeStatus == SSLEngineResult.HandshakeStatus.NEED_TASK ||
             netIn.hasRemaining()
@@ -138,6 +188,75 @@ actual class SSLSession internal constructor(
                 if (r.bytesProduced() == 0 && r.bytesConsumed() == 0) break
             }
         }
+    }
+
+    /**
+     * Сверить имя из сертификата собеседника с ожидаемым.
+     *
+     * Вызывается один раз, при первом переходе рукопожатия в FINISHED.
+     * Использует штатный `HostnameChecker`-эквивалент JSSE через
+     * `X509ExtendedTrustManager`-подобную логику: разбираем SAN/CN сами,
+     * потому что `HttpsURLConnection.getDefaultHostnameVerifier()` для
+     * произвольного сокета не предназначен и ведёт себя по-разному в разных JDK.
+     */
+    private fun verifyHostnameOnce() {
+        if (hostnameChecked || expectedHostname.isNullOrEmpty()) return
+        /*
+         * ⚠️ Признак готовности — НАЛИЧИЕ сертификата собеседника, а не
+         * `handshakeStatus`.
+         *
+         * Привязка к `FINISHED`/`NOT_HANDSHAKING` давала флак: в TLS 1.3 статус
+         * успевает смениться между вызовами, и проверка то срабатывала, то
+         * проскакивала мимо. Сертификат же появляется сразу после
+         * Certificate-сообщения и дальше не меняется — это устойчивый признак.
+         */
+        val peer = try {
+            engine.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        hostnameChecked = true
+        if (!hostnameMatches(expectedHostname, peer)) {
+            throw TLSHandshakeException(
+                "сертификат выписан не на '$expectedHostname' — проверка имени не пройдена",
+            )
+        }
+    }
+
+    /** RFC 6125: SAN dNSName в приоритете, CN — только если SAN нет. */
+    private fun hostnameMatches(expected: String, cert: java.security.cert.X509Certificate): Boolean {
+        val names = mutableListOf<String>()
+        runCatching {
+            cert.subjectAlternativeNames?.forEach { entry ->
+                // entry = [type, value]; тип 2 = dNSName, 7 = iPAddress
+                if (entry.size >= 2 && (entry[0] == 2 || entry[0] == 7)) {
+                    (entry[1] as? String)?.let { names += it }
+                }
+            }
+        }
+        if (names.isEmpty()) {
+            runCatching {
+                cert.subjectX500Principal.name
+                    .split(",")
+                    .firstOrNull { it.trim().startsWith("CN=") }
+                    ?.substringAfter("CN=")
+                    ?.let { names += it.trim() }
+            }
+        }
+        return names.any { matchesPattern(expected, it) }
+    }
+
+    /** Совпадение с учётом одного левого wildcard-сегмента. */
+    private fun matchesPattern(host: String, pattern: String): Boolean {
+        val h = host.lowercase()
+        val p = pattern.lowercase()
+        if (p == h) return true
+        if (!p.startsWith("*.")) return false
+        val suffix = p.substring(1) // ".example.com"
+        if (!h.endsWith(suffix)) return false
+        val prefix = h.dropLast(suffix.length)
+        // wildcard покрывает ровно одну метку и не покрывает пустую
+        return prefix.isNotEmpty() && !prefix.contains('.')
     }
 
     private fun runDelegatedTasks() {
