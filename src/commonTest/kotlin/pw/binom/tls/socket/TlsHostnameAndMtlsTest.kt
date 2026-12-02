@@ -264,9 +264,17 @@ class TlsHostnameAndMtlsTest {
              * (mTLS), а не порядок обмена, поэтому сервер пишет первым —
              * клиент гарантированно получает ответ.
              */
+            /*
+             * Порядок: прочитать → ответить → ЗАКРЫТЬ.
+             *
+             * close() шлёт close_notify, поэтому клиент видит штатное
+             * завершение, а не «Unexpected EOF during read». Без закрытия
+             * на сервере клиент упрется в обрыв TCP.
+             */
+            val read = conn.read(buf)
             conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return "ok".encodeToByteArray()
+            return buf.copyOf(maxOf(read, 0))
         }
     }
 
@@ -307,9 +315,17 @@ class TlsHostnameAndMtlsTest {
              * (mTLS), а не порядок обмена, поэтому сервер пишет первым —
              * клиент гарантированно получает ответ.
              */
+            /*
+             * Порядок: прочитать → ответить → ЗАКРЫТЬ.
+             *
+             * close() шлёт close_notify, поэтому клиент видит штатное
+             * завершение, а не «Unexpected EOF during read». Без закрытия
+             * на сервере клиент упрется в обрыв TCP.
+             */
+            val read = conn.read(buf)
             conn.write("ok".encodeToByteArray())
             runCatching { conn.close() }
-            return "ok".encodeToByteArray()
+            return buf.copyOf(maxOf(read, 0))
         }
     }
 
@@ -366,13 +382,8 @@ class TlsHostnameAndMtlsTest {
              * закрыл соединение — write блокируется навсегда. `read` до него
              * даже не доходит.
              */
-            /*
-             * Клиент только ЧИТАЕТ: тест проверяет рукопожатие (hostname/mTLS),
-             * а не порядок обмена. Раньше клиент писал "ping" — и на CI
-             * получал `EOF during write`, если сервер успевал закрыться.
-             * Гонка не имеет отношения к предмету теста.
-             */
             val buf = ByteArray(16)
+            conn.write("ping".encodeToByteArray())
             val n = conn.read(buf)
             conn.close()
             buf.copyOf(maxOf(n, 0))

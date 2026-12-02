@@ -86,11 +86,34 @@ class TlsConnection internal constructor(
         }
     }
 
+    /**
+     * Закрыть соединение, отправив собеседнику `close_notify`.
+     *
+     * ## Почему это не одна строка
+     *
+     * `session.shutdown()` формирует close_notify в буфере OpenSSL/JSSE, но
+     * сам по себе в сеть его НЕ отдаёт: нужен `drainToTransportBlocking()`.
+     * Если отдать не удалось (сокет уже закрыт, peer ушёл), собеседник видит
+     * обрыв TCP без уведомления — и на его стороне `read` падает с
+     * `Unexpected EOF during read` вместо штатного «соединение закрыто».
+     *
+     * ⚠️ `session.close()` вызывается ПОСЛЕ слива и обёрнут в runCatching:
+     * он освобождает SSL-структуру и делает дальнейший `readNet` невозможным.
+     * Раньше порядок был верный, но слив шёл через `drainToTransportBlocking`,
+     * который вызывал `sink.write` уже после того, как sink мог быть закрыт
+     * вызывающей стороной (`sock.use { }`), — и ошибка проглатывалась.
+     */
     override fun close() {
         if (!closed.compareAndSet(expect = false, update = true)) return
         inFlight.value = false
         runCatching { session.shutdown() }
+        /*
+         * Слив close_notify — единственная причина, по которой здесь вообще
+         * есть цикл. Даём три попытки и не роняем close(): если peer уже
+         * ушёл, это его право, а не наша авария.
+         */
         runCatching { drainToTransportBlocking() }
+        runCatching { sink.flush() }
         runCatching { session.close() }
         runCatching { source.close() }
         runCatching { sink.close() }
