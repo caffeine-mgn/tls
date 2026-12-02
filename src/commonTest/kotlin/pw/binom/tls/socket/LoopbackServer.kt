@@ -1,79 +1,50 @@
 package pw.binom.tls.socket
 
-import io.ktor.network.selector.SelectorManager
-import io.ktor.network.sockets.ServerSocket
-import io.ktor.network.sockets.Socket
-import io.ktor.network.sockets.aSocket
-import io.ktor.network.sockets.openReadChannel
-import io.ktor.network.sockets.openWriteChannel
-import io.ktor.network.sockets.port
-import io.ktor.utils.io.asSink
-import io.ktor.utils.io.asSource
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.io.Sink
 import kotlinx.io.Source
-import kotlinx.io.buffered
 
 /**
- * Platform-agnostic loopback TCP pair for tests, built on ktor-network.
- * The same ktor-network actual compiles for JVM, Android, and all
- * native targets — there is no per-platform split.
+ * Loopback TCP-пара для тестов TLS. Объявление — общее, транспорт — платформенный.
+ *
+ * ## Почему транспорт разный, а не один ktor
+ *
+ * `TlsConnection.read/write` — БЛОКИРУЮЩИЙ API. Его мост через kotlinx-io
+ * (`asSource()`/`asSink()`) работает нормально, только если под ним лежит
+ * блокирующий транспорт. Если под ним suspend-канал ktor
+ * (`openReadChannel().asSource()`), то каждое чтение внутри уходит в
+ * `runBlocking` — и тогда `withTimeout` в тесте не срабатывает, потому что
+ * таймеру негде исполниться: поток занят вложенным `runBlocking`.
+ *
+ * Симптом (проверено дампом потоков, 30.11.2026): `jvmTest` примерно раз из
+ * трёх на холодном старте висит до таймаута Gradle, все тесты при этом
+ * PASSED, а в стеке «Test worker … parking to wait for BlockingCoroutine»
+ * внутри `ByteReadChannelSource.readAtMostTo`.
+ *
+ * Поэтому:
+ *  - **JVM** (`jvmTest`): настоящий `java.net.Socket` — блокирующий, как и
+ *    сам `TlsConnection`. Флак уходит по конструкции, а не по таймауту.
+ *  - **натив** (`nativeTest`): ktor-network. `java.net` там нет, а BIO
+ *    OpenSSL под ktor-каналом блокируется по-настоящему, вложенного
+ *    `runBlocking` не возникает, флака не наблюдалось.
  */
-class LoopbackServer internal constructor(
-    private val selector: SelectorManager,
-    private val serverSocket: ServerSocket,
-    private val scope: CoroutineScope,
-) : AutoCloseable {
-    val port: Int get() = serverSocket.port
+expect class LoopbackServer : AutoCloseable {
+    internal constructor()
+    val port: Int
 
-    suspend fun accept(): LoopbackSocket {
-        val socket: Socket = serverSocket.accept()
-        return LoopbackSocket(socket)
-    }
+    /** Принять одно соединение. Блокирующий транспорт — вызывать из пула. */
+    suspend fun accept(): LoopbackSocket
 
-    override fun close() {
-        serverSocket.close()
-        selector.close()
-        scope.cancel()
-    }
+    override fun close()
 }
 
-class LoopbackSocket internal constructor(
-    private val socket: Socket,
-    /**
-     * Селектор, которым открыт этот сокет.
-     *
-     * ⚠️ Закрывать обязательно. `loopbackConnect` создаёт свой `SelectorManager`
-     * на каждое соединение, и если его не закрыть, он занимает поток из
-     * `Dispatchers.Default` навсегда. Пул по умолчанию = числу ядер (здесь 8),
-     * поэтому после ~8 незакрытых соединений все потоки заняты селекторами и
-     * следующее TCP-соединение виснет навсегда — тест «просто не заканчивается»,
-     * без ошибки и без таймаута. Именно это и случилось, когда тестов стало
-     * больше: поодиночке всё проходило, вместе — зависало.
-     */
-    private val selector: SelectorManager? = null,
-) : AutoCloseable {
-    fun source(): Source = socket.openReadChannel().asSource().buffered()
-    fun sink(): Sink = socket.openWriteChannel(autoFlush = true).asSink().buffered()
-    override fun close() {
-        socket.close()
-        selector?.close()
-    }
+expect class LoopbackSocket : AutoCloseable {
+    internal constructor()
+    fun source(): Source
+    fun sink(): Sink
+
+    override fun close()
 }
 
-suspend fun loopbackConnect(host: String = "127.0.0.1", port: Int): LoopbackSocket {
-    val selector = SelectorManager()
-    val socket: Socket = aSocket(selector).tcp().connect(host, port)
-    // селектор передаём в сокет: его закроют вместе с соединением
-    return LoopbackSocket(socket, selector)
-}
+expect suspend fun loopbackServer(): LoopbackServer
 
-suspend fun loopbackServer(): LoopbackServer {
-    val selector = SelectorManager()
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val server = aSocket(selector).tcp().bind("127.0.0.1", 0)
-    return LoopbackServer(selector, server, scope)
-}
+expect suspend fun loopbackConnect(host: String = "127.0.0.1", port: Int): LoopbackSocket

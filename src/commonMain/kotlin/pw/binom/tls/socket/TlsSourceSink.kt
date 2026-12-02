@@ -1,3 +1,26 @@
+
+/*
+ * ⚠️ ОГРАНИЧЕНИЕ, найденное живым прогоном (30.11.2026).
+ *
+ * Все `asSource`/`asSink` ниже делегируют в БЛОКИРУЮЩИЕ `TlsConnection.read`
+ * и `write`. Это нормально, когда транспорт — блокирующий (java.net.Socket,
+ * блокирующий BIO), но ЛОМАЕТСЯ, если Source/Sink построены над
+ * suspend-каналом ktor (`socket.openReadChannel().asSource()`):
+ * `readAtMostTo` внутри вызывает `runBlocking`, то есть блокирует поток в
+ * ожидании suspend-операции.
+ *
+ * Симптом на тестах: `jvmTest` иногда висит до таймаута Gradle, а дамп
+ * потоков показывает «Test worker … parking to wait for BlockingCoroutine»
+ * внутри `ByteReadChannelSource.readAtMostTo`. `withTimeout` в этом месте
+ * сработать НЕ МОЖЕТ: таймеру негде исполниться, поток занят вложенным
+ * runBlocking.
+ *
+ * Правило: не смешивать блокирующий мост с ktor-каналом в одном потоке.
+ * Если транспорт suspend — работать с `TlsConnection.read/write` напрямую
+ * из корутины (без asSource/asSink) либо завести для тестов блокирующий
+ * транспорт.
+ */
+
 package pw.binom.tls.socket
 
 import kotlinx.io.Buffer

@@ -7,6 +7,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import pw.binom.tls.testutil.TestCert
 import pw.binom.tls.testutil.TestCertificateGenerator
 import kotlin.test.Test
@@ -98,7 +99,7 @@ class TlsHostnameAndMtlsTest {
      *  - с сертификатом — пройти.
      */
     @Test
-    fun `mtls requires client certificate`() = runBlocking {
+    fun `mtls requires client certificate`() = runBlocking(Dispatchers.Default) {
         if (!isE2ESupported()) return@runBlocking
         val serverCert = TestCertificateGenerator.generateSelfSigned("CN=server.example")
         val clientCert = TestCertificateGenerator.generateSelfSigned("CN=client.example")
@@ -136,7 +137,25 @@ class TlsHostnameAndMtlsTest {
     // ------------------------------------------------------------------ сценарии
 
     /** Один сервер + один клиент, оба в своих scope, оба закрываются гарантированно. */
-    private fun runScenario(body: suspend (LoopbackServer, TestCert) -> Unit): Unit = runBlocking {
+    /**
+     * Один сервер + один клиент.
+     *
+     * ⚠️ `runBlocking(Dispatchers.Default)`, а НЕ `runBlocking {}`.
+     *
+     * Голый `runBlocking` исполняет корутину НА ТЕКУЩЕМ потоке и блокирует
+     * его до конца: это не «пул», это один поток-заложник. Внутри сценария
+     * `TlsConnection.write` уходит в `ByteReadChannelSource.readAtMostTo`, а
+     * тот вызывает свой `runBlocking` — и вложенный runBlocking на уже
+     * заблокированном потоке не даёт планировщику ни одного шанса. Результат:
+     * `withTimeout` не может сработать, потому что таймеру негде исполниться.
+     *
+     * С `Dispatchers.Default` корутина живёт на пуле, таймауты работают, а
+     * блокирующий write в worst case съедает одного воркера, а не весь тест.
+     * Дамп потоков это и показал: «Test worker … parking to wait for
+     * BlockingCoroutine».
+     */
+    private fun runScenario(body: suspend (LoopbackServer, TestCert) -> Unit): Unit =
+        runBlocking(Dispatchers.Default) {
         if (!isE2ESupported()) return@runBlocking
         val cert = TestCertificateGenerator.generateSelfSigned("CN=right.example")
         val server = loopbackServer()
@@ -159,7 +178,7 @@ class TlsHostnameAndMtlsTest {
         serverCert: TestCert,
         clientCert: TestCert,
         clientConfig: ClientTlsConfig?,
-    ): Pair<Throwable?, Throwable?> = runBlocking {
+    ): Pair<Throwable?, Throwable?> = runBlocking(Dispatchers.Default) {
         val server = loopbackServer()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
@@ -201,9 +220,18 @@ class TlsHostnameAndMtlsTest {
             val ctx = SSLContext.server(listOf(cert.certDer), cert.keyDer)
             val conn = sock.source().tlsServer(sock.sink(), ctx)
             val buf = ByteArray(64)
-            val n = withTimeout(10_000) { conn.read(buf) }
-            if (n > 0) conn.write("ok".encodeToByteArray())
-            conn.close()
+            /*
+             * ВСЕ блокирующие вызовы под таймаутом: read, write и close.
+             * `TlsConnection` не имеет таймаутов в контракте, а сервер в тесте
+             * может ждать данные, которых клиент не пришлёт (отвергнутое
+             * рукопожатие) — тогда любой из них висит вечно.
+             */
+            val n = withTimeout(SERVER_TIMEOUT_MS) {
+                val read = conn.read(buf)
+                if (read > 0) conn.write("ok".encodeToByteArray())
+                read
+            }
+            withTimeoutOrNull(SERVER_TIMEOUT_MS) { runCatching { conn.close() } }
             return buf.copyOf(maxOf(n, 0))
         }
     }
@@ -227,9 +255,18 @@ class TlsHostnameAndMtlsTest {
             )
             val conn = sock.source().tlsServer(sock.sink(), ctx)
             val buf = ByteArray(64)
-            val n = withTimeout(10_000) { conn.read(buf) }
-            if (n > 0) conn.write("ok".encodeToByteArray())
-            conn.close()
+            /*
+             * ВСЕ блокирующие вызовы под таймаутом: read, write и close.
+             * `TlsConnection` не имеет таймаутов в контракте, а сервер в тесте
+             * может ждать данные, которых клиент не пришлёт (отвергнутое
+             * рукопожатие) — тогда любой из них висит вечно.
+             */
+            val n = withTimeout(SERVER_TIMEOUT_MS) {
+                val read = conn.read(buf)
+                if (read > 0) conn.write("ok".encodeToByteArray())
+                read
+            }
+            withTimeoutOrNull(SERVER_TIMEOUT_MS) { runCatching { conn.close() } }
             return buf.copyOf(maxOf(n, 0))
         }
     }
@@ -247,6 +284,17 @@ class TlsHostnameAndMtlsTest {
      * задач Test в build.gradle.kts (3 минуты). Зависший тест падает с внятным
      * сообщением вместо бесконечного ожидания.
      */
+    /**
+     * Клиентское рукопожатие + один обмен.
+     *
+     * ⚠️ `conn.read` обёрнут в `withTimeout` — и это не перестраховка.
+     * `TlsConnection.read/write` БЛОКИРУЮЩИЕ, таймаутов в контракте нет. В
+     * TLS 1.3 клиент может не получить alert сервера мгновенно (сервер
+     * отвергнул сертификат, но alert идёт своим чередом) — и тогда read ждёт
+     * вечно. На прогретом JIT это укладывалось в секунды, на холодном
+     * раннере висело до таймаута Gradle (3 минуты). Проверено дважды на
+     * разных тестах этого файла.
+     */
     private suspend fun clientHandshake(
         port: Int,
         serverName: String,
@@ -256,13 +304,32 @@ class TlsHostnameAndMtlsTest {
         return try {
             val ctx = SSLContext.client(config)
             val conn = sock.source().tlsClient(sock.sink(), ctx, serverName = serverName, port = port)
-            conn.write("ping".encodeToByteArray())
+            /*
+             * ⚠️ Таймаут нужен и на write, не только на read.
+             *
+             * Проверено диагностикой: в сценарии «сервер требует клиентский
+             * сертификат, клиент не дал» зависает именно `conn.write`: TLS 1.3
+             * позволяет клиенту слать данные до получения alert, а сервер уже
+             * закрыл соединение — write блокируется навсегда. `read` до него
+             * даже не доходит.
+             */
             val buf = ByteArray(16)
-            val n = conn.read(buf)
+            val n = withTimeout(HANDSHAKE_TIMEOUT_MS) {
+                conn.write("ping".encodeToByteArray())
+                conn.read(buf)
+            }
             conn.close()
             buf.copyOf(maxOf(n, 0))
         } finally {
             sock.close()
         }
+    }
+
+    private companion object {
+        /** Потолок на один блокирующий read: дольше — уже не «медленно», а висит. */
+        const val HANDSHAKE_TIMEOUT_MS = 15_000L
+
+        /** Потолок на серверную сторону одного сценария. */
+        const val SERVER_TIMEOUT_MS = 10_000L
     }
 }
