@@ -90,7 +90,17 @@ class TlsHostnameAndMtlsTest {
                 config = ClientTlsConfig(trustAll = true, verifyHostname = true),
             )
         }
-        assertTrue(result.isSuccess, "trustAll обязан пропускать любое имя: ${result.exceptionOrNull()}")
+        /*
+         * Диагностика CI (2.12.2026): тест падал на раннере, локально 5/5.
+         * Печатаем ВСЁ, что нужно для разбора: текст ошибки, её тип и стек.
+         * Ошибка не врёт — врёт догадка о её причине.
+         */
+        val err = result.exceptionOrNull()
+        if (!result.isSuccess) {
+            println("[TRUSTALL] FAILED: ${err?.javaClass?.name}: ${err?.message}")
+            err?.printStackTrace()
+        }
+        assertTrue(result.isSuccess, "trustAll обязан пропускать любое имя: $err")
     }
 
     /**
