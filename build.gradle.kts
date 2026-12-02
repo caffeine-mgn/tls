@@ -204,7 +204,29 @@ fun opensslToolchain(kt: KonanTarget): OpenSSLToolchain {
         "CC" to compiler.absolutePath,
         "CXX" to cxxCompiler.absolutePath,
         "AR" to archiver.absolutePath,
-        "RANLIB" to (if (ranlib.exists()) ranlib.absolutePath else "ranlib"),
+        /*
+         * ⚠️ RANLIB: НЕ системный `ranlib` на Apple-хосте.
+         *
+         * В тулчейне K/N рядом с llvm-ar есть только он — `llvm-ranlib` там
+         * НЕТ, поэтому прежний код откатывался на системный `/usr/bin/ranlib`
+         * (это макосовский ar-ранlib). При кросс-сборке linux-OpenSSL он
+         * получает ELF-объекты, не понимает их и оставляет в архиве одну
+         * таблицу символов: libssl.a/libcrypto.a получались по 96 байт с
+         * единственным членом `__.SYMDEF SORTED`.
+         *
+         * Сборка при этом рапортовала успех, а линковка падала на
+         * `undefined symbol: BIO_new` — симптом, который я искал не в том
+         * месте (пути, регистр) два захода.
+         *
+         * `llvm-ar` умеет и создавать архив, и строить в нём индекс
+         * (`s` = ranlib). Поэтому при отсутствии llvm-ranlib отдаём ему.
+         */
+        "RANLIB" to when {
+            ranlib.exists() -> ranlib.absolutePath
+            System.getProperty("os.name").lowercase().contains("mac") ->
+                "${archiver.absolutePath} s"
+            else -> "ranlib"
+        },
     ) + AppleSdkEnv.forTarget(kt.name, tc.cFlags)
     return OpenSSLToolchain(opensslConfigureName(kt), cflags, env)
 }
