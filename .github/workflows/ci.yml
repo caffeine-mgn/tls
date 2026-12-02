@@ -76,25 +76,18 @@ jobs:
       - name: Link Linux native test binary
         run: ./gradlew linkDebugTestLinuxX64 --stacktrace
 
+      # ⚠️ По одному тесту в отдельном процессе, а не весь набор разом.
+      #
+      # На раннере прогон зависал на «mtls requires client certificate» и висел
+      # до kill, не сообщая ничего. Локально тот же бинарь проходит 9/9,
+      # включая 8 повторов одного mtls — воспроизвести не удаётся. При этом
+      # per-test запуск даёт точный список того, что не работает на раннере,
+      # за минуты вместо часов и без «тишины в логе».
+      #
+      # Скрипт кладёт каждый тест в свой процесс с таймаутом: зависший
+      # помечается FAIL по таймауту, прогон идёт дальше.
       - name: Run Linux native tests
-        run: |
-          set -euo pipefail
-          BIN=build/bin/linuxX64/debugTest/test.kexe
-          test -x "$BIN" || { echo "ERROR: нет $BIN"; exit 1; }
-          timeout -s KILL 600 "$BIN" --ktest_logger=SIMPLE 2>&1 | tee /tmp/native-tests.log
-
-      # Проверяем, что тесты действительно исполнились, а не «прошли» пустым
-      # списком. Такое уже случалось: задача завершалась успехом, не записав
-      # ни одного результата, и поломка выглядела зелёной.
-      - name: Verify native tests ran
-        run: |
-          set -euo pipefail
-          PASSED=$(grep -cE '^Passed: ' /tmp/native-tests.log || true)
-          echo "нативных тестов прошло: $PASSED"
-          test "$PASSED" -ge 9 || { echo "ERROR: ожидалось минимум 9, получено $PASSED"; exit 1; }
-          if grep -qE '^Failed: ' /tmp/native-tests.log; then
-            echo "ERROR: есть упавшие тесты"; grep -E '^Failed: ' /tmp/native-tests.log; exit 1
-          fi
+        run: bash scripts/run-native-tests.sh
 
       - name: Kotlin style
         run: ./gradlew ktlintCheck --stacktrace
