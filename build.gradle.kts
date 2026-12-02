@@ -9,8 +9,8 @@ import pw.binom.tls.gradle.CFlagsUtil
 import pw.binom.tls.gradle.OpenSSLBuildTask
 import pw.binom.tls.gradle.OpenSslBuildGuard
 import java.io.File
-import java.time.Duration
 import java.net.URI
+import java.time.Duration
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -462,8 +462,16 @@ kotlin.targets.withType<org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarge
                     runCatching { f.canonicalFile.absolutePath }.getOrElse { f.absolutePath }
 
                 linkerOpts(
-                    realPath(opensslBuild.get().libssl.get().asFile),
-                    realPath(opensslBuild.get().libcrypto.get().asFile),
+                    realPath(opensslBuild
+                        .get()
+                        .libssl
+                        .get()
+                        .asFile),
+                    realPath(opensslBuild
+                        .get()
+                        .libcrypto
+                        .get()
+                        .asFile),
                 )
             }
         } else {

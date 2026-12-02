@@ -220,7 +220,8 @@ private class JvmWorkerHandle(
 }
 
 actual fun startWorker(name: String, body: () -> Unit): WorkerHandle {
-    val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+    val failure = java.util.concurrent.atomic
+        .AtomicReference<Throwable?>(null)
     val done = java.util.concurrent.CountDownLatch(1)
     val thread = Thread {
         try {

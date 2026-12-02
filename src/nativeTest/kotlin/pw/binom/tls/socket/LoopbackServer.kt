@@ -9,10 +9,10 @@ import io.ktor.network.sockets.openWriteChannel
 import io.ktor.network.sockets.port
 import io.ktor.utils.io.asSink
 import io.ktor.utils.io.asSource
-import kotlinx.io.Sink
-import kotlinx.io.Source
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.io.Sink
+import kotlinx.io.Source
 import kotlinx.io.buffered
 
 /**
@@ -94,6 +94,7 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
      * разблокирует чтение/запись ошибкой, и тест падает вместо зависания.
      */
     private var watchdogJob: kotlinx.coroutines.Job? = null
+
     /*
      * ⚠️ НЕ Dispatchers.Default.
      *
@@ -104,9 +105,9 @@ actual class LoopbackSocket actual constructor() : AutoCloseable {
      *
      * Отдельный пул на 1 поток решает: сторож независим от занятости теста.
      */
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     private val watchdogScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() +
-            @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
             kotlinx.coroutines.newSingleThreadContext("tls-test-watchdog"),
     )
 

@@ -56,7 +56,6 @@ actual class SSLContext internal constructor(
         configureEngine(engine, serverName)
         if (verifyHostname) {
             hostnameHolder?.set(serverName)
-
         }
         /*
          * ⚠️ Явная проверка имени — не дублирование, а необходимость.
@@ -171,7 +170,8 @@ actual class SSLContext internal constructor(
              * `trustAll` обнулял его для соседнего сценария. Отсюда «проверка
              * то работает, то нет» и падающий `hostname match is accepted`.
              */
-            val hostnameHolder = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val hostnameHolder = java.util.concurrent.atomic
+                .AtomicReference<String?>(null)
             val effectiveTrust = if (config.effectiveVerifyHostname && trustManagers != null) {
                 trustManagers.map { HostnameCheckingTrustManager(it, hostnameHolder) }.toTypedArray()
             } else {

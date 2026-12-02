@@ -10,10 +10,10 @@ import openssl3.BIO_read
 import openssl3.BIO_s_mem
 import openssl3.BIO_write
 import openssl3.SSL
-import openssl3.SSL_free
 import openssl3.SSL_ERROR_WANT_READ
 import openssl3.SSL_ERROR_WANT_WRITE
 import openssl3.SSL_do_handshake
+import openssl3.SSL_free
 import openssl3.SSL_get_error
 import openssl3.SSL_read
 import openssl3.SSL_set_bio
@@ -57,7 +57,7 @@ actual class SSLSession internal constructor(
     private val writeBio: CPointer<BIO> = BIO_new(BIO_s_mem())!!
 
     /** Предел итераций рукопожатия: защита от вечного цикла. */
-    private val MAX_HANDSHAKE_ITERATIONS = 4096
+    private val maxHandshakeIterations = 4096
 
     init {
         pw_BIO_set_close(readBio, BIO_NOCLOSE)
@@ -87,9 +87,9 @@ actual class SSLSession internal constructor(
         val buf = ByteArray(16 * 1024)
         var iterations = 0
         while (true) {
-            if (iterations++ > MAX_HANDSHAKE_ITERATIONS) {
+            if (iterations++ > maxHandshakeIterations) {
                 throw TlsProtocolException(
-                    "рукопожатие не завершилось за $MAX_HANDSHAKE_ITERATIONS итераций",
+                    "рукопожатие не завершилось за $maxHandshakeIterations итераций",
                 )
             }
             val rc = SSL_do_handshake(ssl)

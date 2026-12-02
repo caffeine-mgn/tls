@@ -7,11 +7,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import pw.binom.tls.testutil.TestCert
 import pw.binom.tls.testutil.TestCertificateGenerator
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertTrue
 
 /**
@@ -30,7 +28,6 @@ import kotlin.test.assertTrue
  * гарантированно отменяет scope и закрывает сервер.
  */
 class TlsHostnameAndMtlsTest {
-
 
     /**
      * Сертификат выписан на `CN=right.example`, а подключаемся к `wrong.example`.
@@ -174,12 +171,12 @@ class TlsHostnameAndMtlsTest {
      */
     private fun runScenario(body: suspend (LoopbackServer, TestCert) -> Unit): Unit =
         runBlocking(Dispatchers.Default) {
-        if (!isE2ESupported()) return@runBlocking
-        val cert = TestCertificateGenerator.generateSelfSigned("CN=right.example")
-        val server = loopbackServer()
-        val scope = CoroutineScope(SupervisorJob() + serverDispatcher())
-        try {
-            val serverJob = scope.async { runCatching { serveOnce(server, cert) } }
+            if (!isE2ESupported()) return@runBlocking
+            val cert = TestCertificateGenerator.generateSelfSigned("CN=right.example")
+            val server = loopbackServer()
+            val scope = CoroutineScope(SupervisorJob() + serverDispatcher())
+            try {
+                val serverJob = scope.async { runCatching { serveOnce(server, cert) } }
             /*
              * ⚠️ Таймаут на ВЕСЬ клиентский сценарий, а не только на отдельные
              * read/write.
@@ -193,17 +190,17 @@ class TlsHostnameAndMtlsTest {
              * разом: если клиент не уложился — тест падает с внятной ошибкой,
              * а не висит до kill.
              */
-            withTimeout(CLIENT_SCENARIO_TIMEOUT_MS) { body(server, cert) }
-            // сервер должен был обслужить ровно одно соединение
-            withTimeout(10_000) { runCatching { serverJob.await() } }
-        } finally {
-            // ⚠️ Отменяем ДО закрытия сервера: иначе pending accept() остаётся
-            // висеть и цепляет следующий тест.
-            scope.cancel()
-            server.close()
+                withTimeout(CLIENT_SCENARIO_TIMEOUT_MS) { body(server, cert) }
+                // сервер должен был обслужить ровно одно соединение
+                withTimeout(10_000) { runCatching { serverJob.await() } }
+            } finally {
+                // ⚠️ Отменяем ДО закрытия сервера: иначе pending accept() остаётся
+                // висеть и цепляет следующий тест.
+                scope.cancel()
+                server.close()
+            }
+            Unit
         }
-        Unit
-    }
 
     private fun runMtlsScenario(
         serverCert: TestCert,

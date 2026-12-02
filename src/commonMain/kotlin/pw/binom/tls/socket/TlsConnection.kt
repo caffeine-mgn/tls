@@ -135,8 +135,8 @@ class TlsConnection internal constructor(
                             when (retry.state) {
                                 SSLSession.State.OK -> return retry.bytes
                                 SSLSession.State.CLOSED -> {
-                        return 0
-                    }
+                                    return 0
+                                }
                                 else -> return 0
                             }
                         }
@@ -322,7 +322,7 @@ class TlsConnection internal constructor(
 class TlsProtocolException(message: String) : RuntimeException(message)
 
 internal object TlsConnectionFactory {
-        /**
+    /**
      * Создать соединение, СНАЧАЛА выполнив рукопожатие.
      *
      * ⚠️ Раньше рукопожатия как фазы не было: обмен шёл лениво, внутри
@@ -335,7 +335,7 @@ internal object TlsConnectionFactory {
      * Теперь после возврата из этой функции либо соединение установлено
      * и сертификат проверен, либо брошено исключение.
      */
-fun handshaken(
+    fun handshaken(
         session: SSLSession,
         source: Source,
         sink: Sink,
@@ -365,5 +365,3 @@ fun handshaken(
         return TlsConnection(session, source, sink)
     }
 }
-
-

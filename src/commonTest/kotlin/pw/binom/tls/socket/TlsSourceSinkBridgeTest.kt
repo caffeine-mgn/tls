@@ -4,7 +4,6 @@ import pw.binom.tls.testutil.TestCert
 import pw.binom.tls.testutil.TestCertificateGenerator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
 
 /**
  * Roundtrip через мост `TlsConnection.asSource()` / `asSink()`.

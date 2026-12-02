@@ -25,7 +25,7 @@ actual class SSLSession internal constructor(
     private var hostnameChecked = false
 
     /** Предел итераций рукопожатия: защита от вечного цикла. */
-    private val MAX_HANDSHAKE_ITERATIONS = 4096
+    private val maxHandshakeIterations = 4096
 
     actual enum class State { OK, WANT_READ, WANT_WRITE, CLOSED, ERROR }
 
@@ -159,9 +159,9 @@ actual class SSLSession internal constructor(
 
         var iterations = 0
         while (true) {
-            if (iterations++ > MAX_HANDSHAKE_ITERATIONS) {
+            if (iterations++ > maxHandshakeIterations) {
                 throw TlsProtocolException(
-                    "рукопожатие не завершилось за $MAX_HANDSHAKE_ITERATIONS итераций",
+                    "рукопожатие не завершилось за $maxHandshakeIterations итераций",
                 )
             }
             when (engine.handshakeStatus) {
@@ -176,7 +176,8 @@ actual class SSLSession internal constructor(
                      * Прогресс обязателен: если wrap не произвёл байт и не
                      * сменил статус, дальше будет вечное вращение.
                      */
-                    if (r.bytesProduced() == 0 && engine.handshakeStatus ==
+                    if (r.bytesProduced() == 0 &&
+                        engine.handshakeStatus ==
                         javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_WRAP
                     ) {
                         throw TlsProtocolException("рукопожатие застряло на NEED_WRAP без прогресса")
@@ -361,7 +362,7 @@ actual class SSLSession internal constructor(
             engine.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
         } catch (_: Throwable) {
             null
-        } ?: return   // сертификат ещё не пришёл — проверять нечего
+        } ?: return // сертификат ещё не пришёл — проверять нечего
         hostnameChecked = true
         if (!hostnameMatches(expectedHostname, peer)) {
             throw TLSHandshakeException(
