@@ -9,6 +9,7 @@ import pw.binom.tls.gradle.CFlagsUtil
 import pw.binom.tls.gradle.OpenSSLBuildTask
 import pw.binom.tls.gradle.OpenSslBuildGuard
 import java.io.File
+import java.time.Duration
 import java.net.URI
 
 plugins {
@@ -21,7 +22,31 @@ plugins {
 }
 
 group = "pw.binom"
-version = "0.1.0-SNAPSHOT"
+
+/*
+ * Версия: -Pversion (так передаёт CI) → тег GitHub → SNAPSHOT.
+ *
+ * ## Почему это не одна строка
+ *
+ * До 30.11.2026 здесь стояло `version = "0.1.0-SNAPSHOT"`, и workflow
+ * передавал `-Pversion=${{ github.ref_name }}` — но скрипт тег НЕ читал.
+ * Своё присваивание перебивало параметр, и релиз по тегу `0.1.0` уехал бы
+ * в Maven Central версией `0.1.0-SNAPSHOT`. А Central версию не даёт
+ * перезаписать: имя `0.1.0-SNAPSHOT` сгорело бы навсегда.
+ *
+ * Порядок источников именно такой:
+ *   1. `-Pversion` — его ставит CI из имени тега; главный источник;
+ *   2. `GITHUB_REF_NAME` — на случай локального прогона в CI без -P;
+ *   3. SNAPSHOT — обычная локальная сборка.
+ *
+ * ⚠️ Gradle подставляет literal "unspecified", а не null, если `version`
+ * не задан свойством. Без явной проверки на эту строку fallback не
+ * сработает никогда (проверено на ksqlite/kdatabase).
+ */
+version = (findProperty("version") as String?)
+    ?.takeIf { it.isNotBlank() && it != "unspecified" }
+    ?: System.getenv("GITHUB_REF_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
+    ?: "0.1.0-SNAPSHOT"
 
 // The kn-clang extension (applied above) — resolves the Kotlin/Native Clang
 // toolchain (compiler, archiver, sysroot, per-target CFLAGS) for us.
@@ -408,6 +433,19 @@ dokka {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    // ⚠️ Жёсткий предохранитель от зависших тестов.
+    //
+    // Проблема, которую это решает: `TlsConnection.read` синхронный и внутри
+    // уходит в блокирующий `readAtMostTo`. Если сервер не отвечает, поток стоит
+    // в нём, и `withTimeout` его НЕ прерывает (нужна вытесняемая suspend-точка,
+    // а её нет). Тест «просто не заканчивается»: локально gradle висит до
+    // внешнего timeout, в CI — джоба съедает 6-часовой лимит и падает без
+    // внятной причины. Проверено: чистый baseline репозитория (без новых
+    // тестов) висел так же — дефект был до правок.
+    //
+    // Лечение: тест, не уложившийся в лимит, помечается упавшим, и прогон
+    // завершается. Причину видно в отчёте, а не в истечении таймаута джобы.
+    timeout.set(Duration.ofMinutes(3))
     testLogging {
         events("passed", "failed", "skipped")
         showStandardStreams = true
