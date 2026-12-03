@@ -144,8 +144,19 @@ jobs:
       - name: Make binaries executable
         run: |
           set -euo pipefail
-          chmod +x test-binaries/core/test.kexe test-binaries/connector/test.kexe
-          ls -la test-binaries/core test-binaries/connector
+          # ⚠️ Артефакт распаковывается с сохранением структуры путей, и
+          # префикс зависит от того, как upload-artifact выбрал общий корень.
+          # Поэтому не угадываем раскладку, а находим бинари поиском и
+          # раскладываем в предсказуемые имена.
+          find test-binaries -name test.kexe -type f -print
+          core_bin=$(find test-binaries -path '*core*' -name test.kexe -type f | head -1)
+          conn_bin=$(find test-binaries -path '*connector*' -name test.kexe -type f | head -1)
+          test -n "$core_bin" || { echo "ERROR: не найден бинарь ядра"; exit 1; }
+          test -n "$conn_bin" || { echo "ERROR: не найден бинарь обвязки"; exit 1; }
+          cp "$core_bin" test-core.kexe
+          cp "$conn_bin" test-connector.kexe
+          chmod +x test-core.kexe test-connector.kexe
+          ls -la test-core.kexe test-connector.kexe
 
       # ⚠️ По одному тесту в отдельном процессе — см. scripts/run-native-tests.sh.
       # Прогон всего набора разом на раннере исторически зависал на «mtls»,
@@ -155,7 +166,7 @@ jobs:
       # обвязка (тот же OpenSSL через RawSource/RawSink). Падение в любом —
       # падение джобы.
       - name: Run Linux native tests (core)
-        run: bash scripts/run-native-tests.sh test-binaries/core/test.kexe
+        run: bash scripts/run-native-tests.sh test-core.kexe
 
       - name: Run Linux native tests (connector)
-        run: bash scripts/run-native-tests.sh test-binaries/connector/test.kexe
+        run: bash scripts/run-native-tests.sh test-connector.kexe
