@@ -70,30 +70,6 @@ jobs:
           echo "Версия для публикации: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Install build prerequisites
-        run: |
-          command -v perl >/dev/null 2>&1 || brew install perl
-          perl --version | head -2
-
-      - name: Import GPG key
-        env:
-          GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSWORD }}
-        run: |
-          set -euo pipefail
-          command -v gpg >/dev/null 2>&1 || brew install gnupg
-          mkdir -p ~/.gnupg
-          chmod 700 ~/.gnupg
-          echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
-          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
-          gpgconf --reload gpg-agent
-          if [ -n "$GPG_PASSPHRASE" ]; then
-            printf '%b' "$GPG_KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
-          else
-            printf '%b' "$GPG_KEY" | gpg --batch --yes --pinentry-mode loopback --import
-          fi
-          gpg --list-secret-keys --with-colons | grep -q '^sec' && echo "GPG key imported"
-
       # ⚠️ Прогрев K/N-дистрибуции. Сам LLVM качать НЕ надо: на macOS clang
       # берётся из Xcode (см. AppleClangFallback в buildSrc — плагин указывает
       # на dev-LLVM, которого JetBrains не публикует, поэтому для Apple-хоста
@@ -166,14 +142,18 @@ jobs:
 
       - name: Publish all targets to Maven Central
         env:
-          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-          GPG_PASSWORD: ${{ secrets.GPG_PASSWORD }}
+          # Ключ целиком, а не keyId: подпись делает JVM-криптография.
+          # Внешний gpg на этом раннере отсутствует, а brew недоступен из
+          # PATH launchd-сервиса — шаг установки падал с exit 127.
+          SIGNING_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.GPG_PASSWORD }}
+          CENTRAL_USER: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASS: ${{ secrets.CENTRAL_PASSWORD }}
         run: |
           set -euo pipefail
           ./gradlew publishToMavenCentral \
             -Pversion=${{ steps.ver.outputs.version }} \
-            -PsigningUseGpg=true \
-            -Psigning.gnupg.keyName="$GPG_KEY_ID" \
-            -Psigning.gnupg.passphrase="$GPG_PASSWORD" \
-            -PmavenCentralUsername=${{ secrets.CENTRAL_USERNAME }} \
-            -PmavenCentralPassword=${{ secrets.CENTRAL_PASSWORD }}
+            -PsigningInMemoryKey="$SIGNING_KEY" \
+            -PsigningInMemoryKeyPassword="$SIGNING_PASSWORD" \
+            -PmavenCentralUsername="$CENTRAL_USER" \
+            -PmavenCentralPassword="$CENTRAL_PASS"

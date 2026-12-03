@@ -559,10 +559,27 @@ mavenPublishing {
     // Автоматический релиз в Central после закрытия staging-репозитория.
     publishToMavenCentral(automaticRelease = true)
 
-    // Подпись включается только когда есть GPG: локальный publishToMavenLocal
-    // не должен требовать ключа, иначе библиотеку нельзя собрать без секретов.
+    /*
+     * Подпись включается только когда есть ключ: локальный publishToMavenLocal
+     * не должен требовать секретов, иначе библиотеку нельзя собрать без них.
+     *
+     * ⚠️ Два пути подписи, и предпочтителен первый:
+     *
+     *  1. `signingInMemoryKey` — ключ целиком лежит в -P-свойстве, подпись
+     *     делает JVM-криптография. Внешний `gpg` не нужен.
+     *  2. `signing.gnupg.keyName` — старый путь через бинарь gpg.
+     *
+     * Второй на Mac-раннере не работает: `gpg` там не установлен, а
+     * `brew install gnupg` падает с «command not found», потому что brew
+     * живёт в /opt/homebrew/bin и отсутствует в PATH у launchd-сервиса
+     * раннера. Шаг «Import GPG key» умирал с exit 127 ещё до сборки.
+     *
+     * Поэтому CI передаёт ключ через signingInMemoryKey, а gpg-ветка
+     * остаётся для тех, у кого он есть локально.
+     */
+    val inMemoryKey = findProperty("signingInMemoryKey") as String?
     val signingKeyId = findProperty("signing.gnupg.keyName") as String?
-    if (signingKeyId != null) {
+    if (inMemoryKey != null || signingKeyId != null) {
         signAllPublications()
     }
 
