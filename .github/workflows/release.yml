@@ -1,36 +1,39 @@
-# Публикация в Maven Central по тегу N.N.N (или N.N.N-suffix).
+# Публикация в Maven Central при создании GitHub Release.
 #
-# Одна джоба на macOS-хосте: macOS — единственная платформа, где Kotlin/Native
-# собирает Apple-таргеты (macosArm64/iosArm64/iosX64/iosSimulatorArm64);
-# linuxX64/linuxArm64/mingwX64/androidNative* кросс-собираются оттуда же.
-# Поэтому ВСЕ цели собираются и уходят ОДНИМ Sonatype-деплойментом здесь —
-# ничего не публикуется с linux-раннера.
+# Триггер — `release: published`, как у большинства библиотек: создаёшь
+# релиз в GitHub UI (он сам создаёт тег), пайплайн забирает версию из
+# имени тега, собирает ВСЕ цели на Mac-раннере и публикует.
 #
-# ⚠️ Для этого проекта критично: OpenSSL собирается из исходников под каждый
-# таргет, и делает это kn-clang с тулчейном самого Kotlin/Native — поэтому
-# mingw-кросс на macOS работает без установленного mingw-w64.
+# Версия берётся из `github.event.release.tag_name` и очищается от
+# префикса `v`: тег `v0.1.0` даёт версию `0.1.0`, потому что Maven
+# Central не принимает версии с буквой `v`, а потребитель пишет
+# `tls:0.1.0`.
 #
-# Порядок: GPG → тесты на хосте → проверка, что в публикации есть ВСЕ цели →
-# публикация. Проверка целей стоит до публикации намеренно: «опубликовали и
-# заметили, что половины артефактов нет» — необратимая ошибка, Maven Central
-# не даёт перезаписать версию.
+# ⚠️ Ручной запуск (`workflow_dispatch`) требует ЯВНУЮ версию в input.
+# Без этого `github.ref_name` дал бы `main`, и в Central уехал бы
+# артефакт `pw.binom:tls-jvm:main` — необратимо.
 
 name: Release to Maven Central
 
 on:
-  push:
-    tags:
-      - '[0-9]+.[0-9]+.[0-9]+*'
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия для публикации (например 0.1.0). Обязательно.'
+        required: true
+        type: string
 
 env:
   KONAN_VERSION: "2.4.20"
 
 jobs:
   publish:
-    # Свой Mac-раннер: единственный хост, где собираются ВСЕ цели,
+    # Всё на своём Mac-раннере: он единственный, где собираются ВСЕ цели,
     # включая Apple. Публикует тоже он — см. комментарий в ci.yml.
     runs-on: macos-arm64
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -44,6 +47,28 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      # ----------------------------------------------------------------
+      # Версия: из релиза либо из input. Проверяется формат, чтобы в
+      # Central не ушло ничего невалидного.
+      # ----------------------------------------------------------------
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "release" ]; then
+            RAW="${{ github.event.release.tag_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          # Срезаем префикс v: тег v0.1.0 -> 0.1.0
+          VERSION="${RAW#v}"
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: '$RAW' не похоже на версию. Ожидается N.N.N или N.N.N-suffix"
+            exit 1
+          fi
+          echo "Версия для публикации: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install build prerequisites
         run: |
@@ -69,9 +94,6 @@ jobs:
           fi
           gpg --list-secret-keys --with-colons | grep -q '^sec' && echo "GPG key imported"
 
-      # ⚠️ Прогрев тулчейна Kotlin/Native: kn-clang ждёт clang в
-      # ~/.konan/dependencies/, а на чистом раннере его нет — сборка OpenSSL
-      # падает с 'No such file or directory: .../llvm-21-aarch64-macos-.../clang'.
       # ⚠️ Прогрев K/N-дистрибуции. Сам LLVM качать НЕ надо: на macOS clang
       # берётся из Xcode (см. AppleClangFallback в buildSrc — плагин указывает
       # на dev-LLVM, которого JetBrains не публикует, поэтому для Apple-хоста
@@ -94,12 +116,17 @@ jobs:
       # Главная проверка перед публикацией: собрались ли ВСЕ цели. На macOS
       # Apple-таргеты собираются нативно, остальные — кроссом; если кросс
       # сломался, задача молча пропускается, и в Central уходит неполный релиз.
+      #
+      # ⚠️ Список полный: 13 публикаций, включая androidNative* и
+      # KotlinMultiplatform. Раньше здесь было 8 — четыре androidNative и
+      # метаданные не проверялись, и неполный релиз проходил проверку.
       - name: Verify all publications are present
         run: |
           set -euo pipefail
           ./gradlew tasks --all --console=plain > /tmp/tasks.txt 2>&1 || true
           missing=0
           for pub in \
+            publishKotlinMultiplatformPublicationToMavenLocal \
             publishJvmPublicationToMavenLocal \
             publishLinuxX64PublicationToMavenLocal \
             publishLinuxArm64PublicationToMavenLocal \
@@ -107,7 +134,11 @@ jobs:
             publishMacosArm64PublicationToMavenLocal \
             publishIosArm64PublicationToMavenLocal \
             publishIosX64PublicationToMavenLocal \
-            publishIosSimulatorArm64PublicationToMavenLocal
+            publishIosSimulatorArm64PublicationToMavenLocal \
+            publishAndroidNativeArm32PublicationToMavenLocal \
+            publishAndroidNativeArm64PublicationToMavenLocal \
+            publishAndroidNativeX64PublicationToMavenLocal \
+            publishAndroidNativeX86PublicationToMavenLocal
           do
             if grep -q "^$pub" /tmp/tasks.txt; then
               echo "OK   $pub"
@@ -121,13 +152,26 @@ jobs:
       - name: Repository hygiene (no build outputs tracked)
         run: test "$(git ls-files | grep -cE '^(build|\.gradle)/')" = "0"
 
+      # Ветка должна совпадать с тегом, иначе опубликуем не то, что
+      # пометили. Для release-события GitHub отдаёт target_commitish.
+      - name: Verify tag matches the released commit
+        if: github.event_name == 'release'
+        run: |
+          set -euo pipefail
+          echo "HEAD: $(git rev-parse HEAD)"
+          echo "tag:  ${{ github.event.release.tag_name }}"
+          # check-out на release-событии уже стоит на теге; сверим, что он
+          # действительно указывает на HEAD.
+          test "$(git rev-parse HEAD)" = "$(git rev-parse '${{ github.event.release.tag_name }}^{commit}')"
+
       - name: Publish all targets to Maven Central
         env:
           GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
           GPG_PASSWORD: ${{ secrets.GPG_PASSWORD }}
         run: |
+          set -euo pipefail
           ./gradlew publishToMavenCentral \
-            -Pversion=${{ github.ref_name }} \
+            -Pversion=${{ steps.ver.outputs.version }} \
             -PsigningUseGpg=true \
             -Psigning.gnupg.keyName="$GPG_KEY_ID" \
             -Psigning.gnupg.passphrase="$GPG_PASSWORD" \
