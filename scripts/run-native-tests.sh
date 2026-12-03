@@ -22,9 +22,17 @@ BIN="${1:-build/bin/linuxX64/debugTest/test.kexe}"
 PER_TEST_TIMEOUT="${PER_TEST_TIMEOUT:-120}"
 
 if [ ! -x "$BIN" ]; then
-  echo "ERROR: нет $BIN"
+  echo "ERROR: нет исполняемого $BIN"
   exit 1
 fi
+
+# ⚠️ Путь без слэша (`test-core.kexe`) оболочка ищет в PATH и не находит —
+# на CI это дало «command not found» при существующем файле. Приводим к
+# виду, который shell понимает как путь.
+case "$BIN" in
+  */*) ;;
+  *) BIN="./$BIN" ;;
+esac
 
 # Имена тестов берём у самого бинаря: --ktest_list_tests печатает класс
 # строкой без отступа, а имена тестов — с отступом в два пробела:
