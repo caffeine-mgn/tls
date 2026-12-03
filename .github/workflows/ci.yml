@@ -72,21 +72,21 @@ jobs:
           "$(xcrun -f clang)" --version | head -2
 
       - name: Run JVM tests
-        run: ./gradlew jvmTest --stacktrace
+        run: ./gradlew :core:jvmTest :connector:jvmTest --stacktrace
 
       # Apple-цели: компиляция и исполнение macosArm64-тестов.
       # На linux-хосте эти задачи недоступны принципиально — нужен Xcode.
       - name: Compile every Apple target
         run: |
           ./gradlew \
-            compileKotlinMacosArm64 \
-            compileKotlinIosArm64 \
-            compileKotlinIosX64 \
-            compileKotlinIosSimulatorArm64 \
+            :core:compileKotlinMacosArm64 :connector:compileKotlinMacosArm64 \
+            :core:compileKotlinIosArm64 :connector:compileKotlinIosArm64 \
+            :core:compileKotlinIosX64 :connector:compileKotlinIosX64 \
+            :core:compileKotlinIosSimulatorArm64 :connector:compileKotlinIosSimulatorArm64 \
             --stacktrace
 
       - name: Run macOS native tests
-        run: ./gradlew macosArm64Test --stacktrace
+        run: ./gradlew :core:macosArm64Test :connector:macosArm64Test --stacktrace
 
       # ⚠️ Кросс-компиляция остальных целей НА МАКЕ.
       #
@@ -95,15 +95,15 @@ jobs:
       # исходников тем же kn-clang. Проверено локально на этом маке:
       # compileKotlinLinuxX64 — BUILD SUCCESSFUL, compileKotlinMingwX64 тоже.
       - name: Compile Linux target (cross)
-        run: ./gradlew compileKotlinLinuxX64 --stacktrace
+        run: ./gradlew :core:compileKotlinLinuxX64 :connector:compileKotlinLinuxX64 --stacktrace
 
       - name: Compile Windows target (cross)
-        run: ./gradlew compileKotlinMingwX64 --stacktrace
+        run: ./gradlew :core:compileKotlinMingwX64 :connector:compileKotlinMingwX64 --stacktrace
 
       # Линковка linux-тестового бинаря: проверяет, что кросс-сборка доходит
       # до исполняемого файла. Запустить его здесь нельзя — Linux нужен живой.
       - name: Link Linux native test binary
-        run: ./gradlew linkDebugTestLinuxX64 --stacktrace
+        run: ./gradlew :core:linkDebugTestLinuxX64 :connector:linkDebugTestLinuxX64 --stacktrace
 
       - name: Kotlin style
         run: ./gradlew ktlintCheck --stacktrace
@@ -112,8 +112,12 @@ jobs:
       - name: Upload Linux test binary
         uses: actions/upload-artifact@v4
         with:
-          name: linux-test-binary
-          path: build/bin/linuxX64/debugTest/test.kexe
+          name: linux-test-binaries
+          # Два модуля — два бинаря. Плоская раскладка, чтобы linux-джоба
+          # не зависела от структуры каталогов.
+          path: |
+            core/build/bin/linuxX64/debugTest/test.kexe
+            connector/build/bin/linuxX64/debugTest/test.kexe
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -131,17 +135,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download Linux test binary
+      - name: Download Linux test binaries
         uses: actions/download-artifact@v4
         with:
-          name: linux-test-binary
-          path: build/bin/linuxX64/debugTest
+          name: linux-test-binaries
+          path: test-binaries
 
-      - name: Make binary executable
-        run: chmod +x build/bin/linuxX64/debugTest/test.kexe
+      - name: Make binaries executable
+        run: |
+          set -euo pipefail
+          chmod +x test-binaries/core/test.kexe test-binaries/connector/test.kexe
+          ls -la test-binaries/core test-binaries/connector
 
       # ⚠️ По одному тесту в отдельном процессе — см. scripts/run-native-tests.sh.
       # Прогон всего набора разом на раннере исторически зависал на «mtls»,
       # ничего не сообщая; per-test запуск даёт точный список за минуты.
-      - name: Run Linux native tests
-        run: bash scripts/run-native-tests.sh
+      #
+      # Два модуля: сначала ядро (чистый OpenSSL без kotlinx-io), потом
+      # обвязка (тот же OpenSSL через RawSource/RawSink). Падение в любом —
+      # падение джобы.
+      - name: Run Linux native tests (core)
+        run: bash scripts/run-native-tests.sh test-binaries/core/test.kexe
+
+      - name: Run Linux native tests (connector)
+        run: bash scripts/run-native-tests.sh test-binaries/connector/test.kexe

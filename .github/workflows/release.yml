@@ -101,27 +101,32 @@ jobs:
           set -euo pipefail
           ./gradlew tasks --all --console=plain > /tmp/tasks.txt 2>&1 || true
           missing=0
-          for pub in \
-            publishKotlinMultiplatformPublicationToMavenLocal \
-            publishJvmPublicationToMavenLocal \
-            publishLinuxX64PublicationToMavenLocal \
-            publishLinuxArm64PublicationToMavenLocal \
-            publishMingwX64PublicationToMavenLocal \
-            publishMacosArm64PublicationToMavenLocal \
-            publishIosArm64PublicationToMavenLocal \
-            publishIosX64PublicationToMavenLocal \
-            publishIosSimulatorArm64PublicationToMavenLocal \
-            publishAndroidNativeArm32PublicationToMavenLocal \
-            publishAndroidNativeArm64PublicationToMavenLocal \
-            publishAndroidNativeX64PublicationToMavenLocal \
-            publishAndroidNativeX86PublicationToMavenLocal
-          do
-            if grep -q "^$pub" /tmp/tasks.txt; then
-              echo "OK   $pub"
-            else
-              echo "MISSING $pub"
-              missing=1
-            fi
+          # ⚠️ Два модуля — проверяем оба. Задачи в выводе `tasks --all`
+          # идут с префиксом модуля (`:core:publishJvm...`), поэтому ищем
+          # подстроку, а не начало строки.
+          for module in core connector; do
+            for pub in \
+              publishKotlinMultiplatformPublicationToMavenLocal \
+              publishJvmPublicationToMavenLocal \
+              publishLinuxX64PublicationToMavenLocal \
+              publishLinuxArm64PublicationToMavenLocal \
+              publishMingwX64PublicationToMavenLocal \
+              publishMacosArm64PublicationToMavenLocal \
+              publishIosArm64PublicationToMavenLocal \
+              publishIosX64PublicationToMavenLocal \
+              publishIosSimulatorArm64PublicationToMavenLocal \
+              publishAndroidNativeArm32PublicationToMavenLocal \
+              publishAndroidNativeArm64PublicationToMavenLocal \
+              publishAndroidNativeX64PublicationToMavenLocal \
+              publishAndroidNativeX86PublicationToMavenLocal
+            do
+              if grep -q ":$module:$pub" /tmp/tasks.txt; then
+                echo "OK   :$module:$pub"
+              else
+                echo "MISSING :$module:$pub"
+                missing=1
+              fi
+            done
           done
           test "$missing" = "0" || { echo "ERROR: не все цели доступны для публикации"; exit 1; }
 
