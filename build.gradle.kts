@@ -41,7 +41,7 @@ group = "pw.binom"
  */
 val projectVersion: String = (rootProject.findProperty("version") as String?)
     ?.takeIf { it.isNotBlank() && it != "unspecified" }
-    ?: System.getenv("GITHUB_REF_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("GITHUB_REF_NAME")?.takeIf { it.isNotBlank() }
     ?: "0.1.0-SNAPSHOT"
 
 allprojects {
