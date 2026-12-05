@@ -129,10 +129,13 @@ jobs:
               publishAndroidNativeX64PublicationToMavenLocal \
               publishAndroidNativeX86PublicationToMavenLocal
             do
-              if grep -q ":$module:$pub" /tmp/tasks.txt; then
-                echo "OK   :$module:$pub"
+              # Формат вывода `tasks --all`: "core:publishJvm... - Publishes ...",
+              # БЕЗ ведущего двоеточия. Сравнение с "^<модуль>:<задача> " — иначе
+              # греп не матчит никогда и страж врёт про MISSING на все 26 целей.
+              if grep -q "^${module}:${pub} " /tmp/tasks.txt; then
+                echo "OK   ${module}:${pub}"
               else
-                echo "MISSING :$module:$pub"
+                echo "MISSING ${module}:${pub}"
                 missing=1
               fi
             done
