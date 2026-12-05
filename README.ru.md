@@ -13,7 +13,12 @@ X.509) собирайте поверх этих примитивов сами и
 
 ## Статус
 
-**alpha.** Полный TLS-handshake end-to-end верифицирован на JVM и на
+**alpha.** Опубликована в Maven Central как
+[`pw.binom:tls`](https://central.sonatype.com/artifact/pw.binom/tls) (ядро)
+и [`pw.binom:tls-connector`](https://central.sonatype.com/artifact/pw.binom/tls-connector)
+(обёртка над kotlinx-io) — см. [Установка](#установка).
+
+Полный TLS-handshake end-to-end верифицирован на JVM и на
 `linuxX64` (сервер + клиент, настоящий серт, настоящий сетевой
 loopback). Остальные нативные таргеты подключены (Kotlin-код
 компилируется под все 11), но в этой CI нет хоста с соответствующим
@@ -21,16 +26,62 @@ toolchain'ом, чтобы их прогнать. Какие тесты на к�
 реально идут — см. [Tests](#tests); как получаются per-target
 `.a`-файлы — см. [Native OpenSSL](#native-openssl).
 
+> **Миграция с 0.1.0.** В релизе 0.1.1 библиотека разделена надвое и
+> пакеты переименованы. `SSLSession`, `SSLContext`, конфиги и исключения
+> переехали из `pw.binom.tls.socket` в `pw.binom.tls`; слой kotlinx-io
+> (`tlsConnect` / `tlsServer`, `TlsConnection`, `Source.tlsClient`,
+> `asSource` / `asSink`) переехал в `pw.binom.tls.connector` нового
+> артефакта `tls-connector`. Добавьте этот артефакт в зависимости, чтобы
+> extension-функции продолжили работать.
+
+## Установка
+
+Два артефакта: `tls` — сама сессия, `tls-connector` — обёртка над
+kotlinx-io поверх неё. `tls-connector` транзитивно отдаёт `tls` и
+`kotlinx-io-core`, поэтому для обёртки достаточно одной строки;
+зависите только от `tls`, если ведёте `SSLSession` сами.
+
+```kotlin
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            // Слой Source/Sink (tlsClient, tlsServer, TlsConnection,
+            // asSource, asSink) — тянет pw.binom:tls с собой:
+            implementation("pw.binom:tls-connector:0.1.1")
+            // ...или чистая сессия, без kotlinx-io:
+            implementation("pw.binom:tls:0.1.1")
+        }
+    }
+}
+```
+
+```groovy
+// Groovy DSL
+dependencies {
+    implementation 'pw.binom:tls-connector:0.1.1'
+    implementation 'pw.binom:tls:0.1.1'
+}
+```
+
+Оба артефакта публикуют все 13 таргетов из [Targets](#targets),
+так что любой JVM-, Android-JVM-, Apple-, Linux-, Windows- или
+`androidNative*`-таргет потребителя резолвится.
+
 ## Дизайн
 
 ```
-commonMain
- └─ pw.binom.tls.socket
+core  (pw.binom:tls)                commonMain
+ └─ pw.binom.tls
       ├─ SSLSession          — низкоуровневый, byte-array, state machine (expect class)
       ├─ SSLContext          — client(...) / server(certChainDer, privateKeyDer) (expect class)
-      ├─ TlsConnection       — обёртка над kotlinx-io, блокирующие read / write / close
-      ├─ tlsConnect / tlsServer — фабрики handshake-а (Source, Sink)
-      └─ Source.tlsClient / .tlsServer — extension-функции kotlinx-io
+      ├─ TlsVersion / ServerTlsConfig / ClientTlsConfig / ClientCertificate
+      └─ TLSException, TLSHandshakeException, TlsProtocolException
+
+connector  (pw.binom:tls-connector) commonMain
+ └─ pw.binom.tls.connector
+      ├─ TlsConnection       — обёртка байтового канала; блокирующие read / write / close
+      ├─ tlsConnect / tlsServer — фабрики handshake-а поверх пары RawSource / RawSink
+      └─ RawSource.tlsClient / .tlsServer, TlsConnection.asSource() / .asSink()
 ```
 
 **Нет** модуля криптографии, **нет** модуля PEM, **нет** построителя
@@ -39,14 +90,14 @@ X.509. Библиотека намеренно останавливается н
 
 ## Примеры
 
-Библиотека **транспорт-агностична**: вы приносите свою пару
-`Source` / `Sink` для байтового канала под TLS (kotlinx-io,
-ktor-network, java.nio, raw-сокеты, что угодно). Библиотека
-оборачивает этот транспорт в `SSLSession` и отдаёт либо
-корутинно-дружественный
-[`TlsConnection`](#3-tlsconnection--coroutine-wrapper-source--sink),
+Библиотека **транспорт-агностична**: вы приносите свой байтовый канал
+под TLS (kotlinx-io `RawSource` / `RawSink`, ktor-network, java.nio,
+raw-сокеты, что угодно; пара kotlinx-io `Source` / `Sink` или `Buffer`
+тоже подходит, поскольку они наследуют `Raw*`-типы). Библиотека
+оборачивает этот транспорт в `SSLSession` и отдаёт либо блокирующий
+[`TlsConnection`](#5-tlsconnection--блокирующая-обёртка-rawsource-rawsink),
 либо сырой
-[`SSLSession`](#4-sslsesession--drive-the-state-machine-yourself)
+[`SSLSession`](#4-sslsesession--управляйте-state-machine-сами)
 state machine.
 
 ### 1. TLS-клиент — extension-функции kotlinx-io поверх любого байтового транспорта
@@ -172,7 +223,7 @@ fun drainNet() {
 }
 ```
 
-### 5. `TlsConnection` — корутинная обёртка (`Source`, `Sink`)
+### 5. `TlsConnection` — блокирующая обёртка (`RawSource`, `RawSink`)
 
 `TlsConnection` — это тип, возвращаемый `source.tlsClient(...)` /
 `source.tlsServer(...)` (и top-level фабриками `tlsConnect` /
@@ -286,11 +337,11 @@ expect class SSLSession : AutoCloseable {
 | `iosSimulatorArm64`   | OpenSSL 3 (cinterop)     | self-built `libssl.a` + `libcrypto.a` |
 | `macosArm64`          | OpenSSL 3 (cinterop)     | self-built `libssl.a` + `libcrypto.a` |
 
-Библиотека публикуется как JVM klib/jar — Android-приложения
-(minSdk 24+) и любой другой JVM-хост подтягивают её через Gradle
-так же, как kotlinx-io или OkHttp. `androidNative*` (Kotlin/Native →
-NDK) — это **отдельные** KMP-таргеты, которые линкуют self-built
-OpenSSL `.a`-файлы для нативного Android-кода.
+Оба артефакта публикуют **все** перечисленные таргеты в Maven Central,
+поэтому потребитель под любым из них резолвится через Gradle так же,
+как подтягивает kotlinx-io или OkHttp: Android-приложения (minSdk 24+)
+берут JVM-jar, нативный Android-код — `androidNative*` (Kotlin/Native →
+NDK), которые линкуют self-built OpenSSL `.a`-файлы.
 
 Нативные таргеты линкуются с `libssl.a` / `libcrypto.a`, которые этот
 проект **собирает сам** (см. [Native OpenSSL](#native-openssl)) —

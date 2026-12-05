@@ -12,7 +12,12 @@ for cert/keys.
 
 ## Status
 
-**alpha.** Full TLS handshake verified end-to-end on JVM and on
+**alpha.** Published to Maven Central as
+[`pw.binom:tls`](https://central.sonatype.com/artifact/pw.binom/tls) (core)
+and [`pw.binom:tls-connector`](https://central.sonatype.com/artifact/pw.binom/tls-connector)
+(kotlinx-io wrapper) — see [Install](#install).
+
+Full TLS handshake verified end-to-end on JVM and on
 `linuxX64` (server + client, real cert, real network loopback). Other
 native targets are wired (the Kotlin code compiles for all 11 of them)
 but only exercised when a host with the right toolchain runs the test
@@ -20,16 +25,62 @@ but only exercised when a host with the right toolchain runs the test
 [Native OpenSSL](#native-openssl) for how the per-target .a files are
 produced.
 
+> **Upgrading from 0.1.0.** Release 0.1.1 split the library in two and
+> renamed the packages. `SSLSession`, `SSLContext`, the config types and
+> the exceptions moved `pw.binom.tls.socket` → `pw.binom.tls`; the
+> kotlinx-io layer (`tlsConnect` / `tlsServer`, `TlsConnection`,
+> `Source.tlsClient`, `asSource` / `asSink`) moved to
+> `pw.binom.tls.connector` in the new `tls-connector` artifact. Add that
+> dependency to keep the extension functions working.
+
+## Install
+
+Two artifacts: `tls` is the session itself, `tls-connector` is the
+kotlinx-io wrapper on top of it. `tls-connector` exposes `tls` and
+`kotlinx-io-core` transitively, so one line covers the wrapper; depend
+on `tls` alone if you drive `SSLSession` yourself.
+
+```kotlin
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            // The Source/Sink layer (tlsClient, tlsServer, TlsConnection,
+            // asSource, asSink) — brings pw.binom:tls along with it:
+            implementation("pw.binom:tls-connector:0.1.1")
+            // ...or the bare session, with no kotlinx-io:
+            implementation("pw.binom:tls:0.1.1")
+        }
+    }
+}
+```
+
+```groovy
+// Groovy DSL
+dependencies {
+    implementation 'pw.binom:tls-connector:0.1.1'
+    implementation 'pw.binom:tls:0.1.1'
+}
+```
+
+Both artifacts publish all 13 targets of [Targets](#targets), so any
+JVM, Android-JVM, Apple, Linux, Windows or `androidNative*` target of a
+consumer resolves.
+
 ## Design
 
 ```
-commonMain
- └─ pw.binom.tls.socket
+core  (pw.binom:tls)                commonMain
+ └─ pw.binom.tls
       ├─ SSLSession          — lowest-level, byte-array, state machine (expect class)
       ├─ SSLContext          — client(...) / server(certChainDer, privateKeyDer) (expect class)
-      ├─ TlsConnection       — kotlinx-io wrapper, blocking read / write / close
-      ├─ tlsConnect / tlsServer — handshake factories (Source, Sink)
-      └─ Source.tlsClient / .tlsServer — kotlinx-io extension functions
+      ├─ TlsVersion / ServerTlsConfig / ClientTlsConfig / ClientCertificate
+      └─ TLSException, TLSHandshakeException, TlsProtocolException
+
+connector  (pw.binom:tls-connector) commonMain
+ └─ pw.binom.tls.connector
+      ├─ TlsConnection       — wrapper over the byte channel; blocking read / write / close
+      ├─ tlsConnect / tlsServer — handshake factories over a RawSource / RawSink pair
+      └─ RawSource.tlsClient / .tlsServer, TlsConnection.asSource() / .asSink()
 ```
 
 There is **no** crypto module, **no** PEM module, **no** X.509 builder. The
@@ -38,12 +89,14 @@ as raw DER bytes.
 
 ## Examples
 
-The library is **transport-agnostic**: you bring your own `Source` /
-`Sink` for the byte channel under TLS (kotlinx-io, ktor-network,
-java.nio, raw sockets, anything). The library wraps that transport in
-`SSLSession` and gives you either a coroutine-friendly
-[`TlsConnection`](#3-tlsconnection--coroutine-wrapper-source--sink) or
-a raw [`SSLSession`](#4-sslsesession--drive-the-state-machine-yourself)
+The library is **transport-agnostic**: you bring your own byte channel
+under TLS (kotlinx-io `RawSource` / `RawSink`, ktor-network, java.nio,
+raw sockets, anything — a kotlinx-io `Source` / `Sink` or `Buffer`
+qualifies, since both extend the `Raw*` types). The library wraps that
+transport in `SSLSession` and gives you either the blocking
+[`TlsConnection`](#5-tlsconnection--blocking-wrapper-rawsource-rawsink)
+or a raw
+[`SSLSession`](#4-sslsesession--drive-the-state-machine-yourself)
 state machine.
 
 ### 1. TLS client — kotlinx-io extensions over any byte transport
@@ -169,7 +222,7 @@ fun drainNet() {
 }
 ```
 
-### 5. `TlsConnection` — coroutine wrapper (`Source`, `Sink`)
+### 5. `TlsConnection` — blocking wrapper (`RawSource`, `RawSink`)
 
 `TlsConnection` is the type returned by `source.tlsClient(...)` /
 `source.tlsServer(...)` (and by the top-level `tlsConnect` /
@@ -283,11 +336,11 @@ transport, and tries again. The semantics intentionally mirror OpenSSL's
 | `iosSimulatorArm64`    | OpenSSL 3 (cinterop)    | self-built `libssl.a` + `libcrypto.a` |
 | `macosArm64`           | OpenSSL 3 (cinterop)    | self-built `libssl.a` + `libcrypto.a` |
 
-The library is published as a JVM klib/jar only — Android application
-consumers (minSdk 24+) and any other JVM host pick it up via Gradle
-the same way they pull kotlinx-io or OkHttp. `androidNative*`
-(Kotlin/Native → NDK) are the *separate* KMP targets that link the
-self-built OpenSSL `.a` files for native Android code.
+Both artifacts publish **all** of these targets to Maven Central, so a
+consumer on any of them resolves Gradle-metadata-wise the same way it
+pulls kotlinx-io or OkHttp — Android application consumers (minSdk 24+)
+pick up the JVM jar, native Android code picks up `androidNative*`
+(Kotlin/Native → NDK), which link the self-built OpenSSL `.a` files.
 
 Native targets link against `libssl.a` / `libcrypto.a` that this project
 **builds itself** (see [Native OpenSSL](#native-openssl)) — nothing is
