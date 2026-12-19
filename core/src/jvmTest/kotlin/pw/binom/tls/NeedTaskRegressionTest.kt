@@ -6,9 +6,9 @@ import javax.net.ssl.SSLEngineResult
 import javax.net.ssl.SSLEngineResult.HandshakeStatus
 import javax.net.ssl.SSLEngineResult.Status
 import javax.net.ssl.SSLParameters
-import javax.net.ssl.SSLSession as JavaxSSLSession
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import javax.net.ssl.SSLSession as JavaxSSLSession
 
 /**
  * Регрессия: `NEED_TASK` не должен превращаться в вечный `WANT_READ`.
@@ -64,9 +64,7 @@ class NeedTaskRegressionTest {
             offset: Int,
             length: Int,
             dst: ByteBuffer,
-        ): SSLEngineResult {
-            return doOp(dst)
-        }
+        ): SSLEngineResult = doOp(dst)
 
         override fun wrap(src: ByteBuffer, dst: ByteBuffer): SSLEngineResult = doOp(dst)
 
@@ -93,10 +91,10 @@ class NeedTaskRegressionTest {
             return SSLEngineResult(Status.OK, afterTasks, 0, 0)
         }
 
-
         override fun beginHandshake() = Unit
         override fun closeInbound() = Unit
         override fun closeOutbound() = Unit
+
         /**
          * Как настоящий движок: пока задачи не выполнены — NEED_TASK, после —
          * фактическое состояние (иначе после runDelegatedTasks статус снова
@@ -114,12 +112,14 @@ class NeedTaskRegressionTest {
         override fun getSupportedProtocols(): Array<String> = emptyArray()
         override fun getEnabledProtocols(): Array<String> = emptyArray()
         override fun setEnabledProtocols(protocols: Array<out String>?) = Unit
+
         /** Размеры буферов берутся из настоящей сессии: SSLSession их читает. */
         private val realSession: JavaxSSLSession = run {
             // Свой SSLContext без сертификатов: нужны только размеры буферов
             // (packetBufferSize/applicationBufferSize), которые SSLSession
             // читает из сессии.
-            val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+            val ctx = javax.net.ssl.SSLContext
+                .getInstance("TLS")
             ctx.init(
                 null,
                 arrayOf(
@@ -146,7 +146,6 @@ class NeedTaskRegressionTest {
         override fun getSession(): JavaxSSLSession = realSession
         override fun getHandshakeSession(): JavaxSSLSession? = null
         override fun getSSLParameters(): SSLParameters = SSLParameters()
-
     }
 
     @Test
