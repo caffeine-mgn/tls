@@ -534,7 +534,31 @@ actual class SSLSession internal constructor(
         SSLEngineResult.Status.OK -> when (r.handshakeStatus) {
             SSLEngineResult.HandshakeStatus.NEED_WRAP -> State.WANT_WRITE
             SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> State.WANT_READ
-            SSLEngineResult.HandshakeStatus.NEED_TASK -> State.WANT_READ // re-probe after runDelegatedTasks
+            /*
+             * ⚠️ NEED_TASK — это НЕ «жди данных». Движок просит выполнить
+             * делегированную задачу (на JVM — подпись/ключевой обмен), и пока
+             * она не выполнена, `wrap`/`unwrap` возвращают ровно NEED_TASK.
+             *
+             * Раньше здесь возвращался WANT_READ, а задачи никто не запускал:
+             * вызывающий (у нас — цикл транспорта, который зовёт только
+             * writeApp/readApp/readNet/writeNet) видел WANT_READ, звал снова —
+             * и вечно получал тот же NEED_TASK. Рукопожатие вставало навсегда
+             * в одной фазе: `writeApp(...)->WANT_READ` × ∞.
+             *
+             * Задачи выполняем здесь же, а состояние пересчитываем по факту;
+             * после них движку обычно снова нужна обёртка или развёртка.
+             */
+            SSLEngineResult.HandshakeStatus.NEED_TASK -> {
+                runDelegatedTasks()
+                when (engine.handshakeStatus) {
+                    SSLEngineResult.HandshakeStatus.NEED_WRAP -> State.WANT_WRITE
+                    SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> State.WANT_READ
+                    SSLEngineResult.HandshakeStatus.FINISHED,
+                    SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                    -> State.OK
+                    else -> State.WANT_READ
+                }
+            }
             SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
             SSLEngineResult.HandshakeStatus.FINISHED,
             -> State.OK
